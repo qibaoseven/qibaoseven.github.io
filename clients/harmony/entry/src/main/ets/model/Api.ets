@@ -479,16 +479,502 @@ export class ClassApi {
     return lines.join('\n') + `\n金币 ${have} → ${have - cost}·学分 ${score}`;
   }
 
-  static async initHomework(count: number, subjects: string[]): Promise<string> {
+  static async initHomework(count: number, subjects: string[], types: Record<string, Object> = {}): Promise<string> {
     const names: Record<string, Object> = {};
     subjects.forEach((s, i) => { names[i.toString()] = s; });
     const payload: Record<string, Object> = {
       'student_count': count, 'subject_count': subjects.length, 'subject_names': names
     };
+    if (Object.keys(types).length > 0) payload['types'] = types;
     const r = await Api.request(`/api/class/${Api.classId}/homework/init`,
       http.RequestMethod.POST, JSON.stringify(payload));
     if (!r.ok()) throw new Error('初始化失败 HTTP ' + r.code);
     return `✓ 初始化 ${count} 人 × ${subjects.length} 科`;
+  }
+
+  // ---------- 惩罚管理 ----------
+
+  static async drawPunishment(sid: string): Promise<string> {
+    const json = await ClassApi.load();
+    const d = JSON.parse(json) as Record<string, Object>;
+    const scores = d['scores'] as Record<string, Object>;
+    if (scores === undefined || scores[sid] === undefined) return '没有学号 ' + sid;
+    const row = scores[sid];
+    let name = '学号' + sid;
+    let score = 0;
+    if (Array.isArray(row)) {
+      const arr = row as Object[];
+      name = arr[0] as string;
+      score = arr[1] as number;
+    } else {
+      const o = row as Record<string, Object>;
+      if (o['name'] !== undefined) name = o['name'] as string;
+      if (o['score'] !== undefined) score = o['score'] as number;
+    }
+    if (score >= 100) return `分数需低于 100 才能抽（当前 ${score}）`;
+
+    const pool: Record<string, Object>[] = [];
+    const puns = d['punishments'] as Record<string, Object>;
+    if (puns !== undefined) {
+      const root = puns['punishments'] as Record<string, Object>;
+      if (root !== undefined) {
+        Object.keys(root).forEach((rarity: string) => {
+          const list = root[rarity] as Object[];
+          if (Array.isArray(list)) {
+            list.forEach((v: Object) => {
+              const p = v as Record<string, Object>;
+              const w = p['probability'] !== undefined ? p['probability'] as number : 1;
+              for (let i = 0; i < Math.max(1, w); i++) {
+                const copy = JSON.parse(JSON.stringify(p)) as Record<string, Object>;
+                copy['rarity'] = rarity;
+                pool.push(copy);
+              }
+            });
+          }
+        });
+      }
+    }
+    if (pool.length === 0) return '暂无可用惩罚';
+    const pun = pool[Math.floor(Math.random() * pool.length)];
+    const rarity = pun['rarity'] as string;
+    const timeArr = pun['time'] as Object[];
+    const limit = Array.isArray(timeArr) && timeArr.length > 0 ? timeArr[0] as string : '';
+    const duration = Array.isArray(timeArr) && timeArr.length > 1 ? timeArr[1] as string : '';
+    const deadline = new Date();
+    if (limit.endsWith('d')) {
+      const days = parseInt(limit.substring(0, limit.length - 1));
+      if (!isNaN(days)) deadline.setDate(deadline.getDate() + days);
+    } else {
+      deadline.setHours(deadline.getHours() + 1);
+    }
+    const scoreArr = pun['score'] as Object[];
+    const s0 = Array.isArray(scoreArr) && scoreArr.length > 0 ? scoreArr[0] as number : 0;
+    const s1 = Array.isArray(scoreArr) && scoreArr.length > 1 ? scoreArr[1] as number : 0;
+    const succ = s0 * 10;
+    const fail = s1 * 10;
+    const nu: Record<string, Object> = {
+      'id': Date.now().toString(),
+      'name': pun['name'] !== undefined ? pun['name'] as string : '',
+      'description': pun['description'] !== undefined ? pun['description'] as string : '',
+      'rarity': rarity,
+      'time_limit': limit,
+      'task_duration': duration,
+      'success_gold': succ,
+      'fail_gold': fail,
+      'deadline': deadline.toISOString(),
+      'draw_time': new Date().toISOString(),
+      'status': 'active'
+    };
+    let up = d['userPunishments'] as Record<string, Object>;
+    if (up === undefined) {
+      up = { 'active': {}, 'completed': {} };
+      d['userPunishments'] = up;
+    }
+    let active = up['active'] as Record<string, Object>;
+    if (active === undefined) { active = {}; up['active'] = active; }
+    let list = active[sid] as Object[];
+    if (!Array.isArray(list)) { list = []; active[sid] = list; }
+    list.push(nu);
+    active[sid] = list;
+    up['active'] = active;
+    d['userPunishments'] = up;
+    ClassApi.pushLog(d, '抽取惩罚', sid, name, 0, score, '抽到: ' + (pun['name'] as string));
+    await ClassApi.save(JSON.stringify(d));
+    return `🎯 抽到【${rarity}】${pun['name']}  成功 +${succ} / 失败 ${fail} 金币`;
+  }
+
+  static async completePunishment(sid: string, punId: string, witnessSid: string, success: boolean): Promise<string> {
+    if (sid.length === 0 || punId.length === 0 || witnessSid.length === 0) return '学号 / 惩罚 ID / 见证人都要填';
+    const json = await ClassApi.load();
+    const d = JSON.parse(json) as Record<string, Object>;
+    const up = d['userPunishments'] as Record<string, Object>;
+    if (up === undefined) return '没有惩罚数据';
+    const active = up['active'] as Record<string, Object>;
+    if (active === undefined) return '没有进行中的惩罚';
+    const list = active[sid] as Object[];
+    if (!Array.isArray(list)) return '没有进行中的惩罚';
+    let idx = -1;
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i] as Record<string, Object>;
+      if (p['id'] !== undefined && p['id'] as string === punId) { idx = i; break; }
+    }
+    if (idx < 0) return '找不到这条惩罚';
+    const pun = list[idx] as Record<string, Object>;
+    const finalGold = success
+      ? (pun['success_gold'] !== undefined ? pun['success_gold'] as number : 0)
+      : (pun['fail_gold'] !== undefined ? pun['fail_gold'] as number : 0);
+
+    let golds = d['gold'] as Record<string, Object>;
+    if (golds === undefined) { golds = {}; d['gold'] = golds; }
+    let entry = golds[sid] as Record<string, Object>;
+    if (entry === undefined) { entry = { 'amount': 0 }; golds[sid] = entry; }
+    const goldBefore = entry['amount'] !== undefined ? entry['amount'] as number : 0;
+    entry['amount'] = goldBefore + finalGold;
+    entry['last_updated'] = ClassApi.nowText();
+    golds[sid] = entry;
+    d['gold'] = golds;
+
+    const scores = d['scores'] as Record<string, Object>;
+    let witnessName = '未知';
+    let name = '学号' + sid;
+    let curScore = 0;
+    if (scores !== undefined) {
+      if (scores[witnessSid] !== undefined) {
+        const w = scores[witnessSid];
+        if (Array.isArray(w)) witnessName = (w as Object[])[0] as string;
+        else {
+          const wo = w as Record<string, Object>;
+          if (wo['name'] !== undefined) witnessName = wo['name'] as string;
+        }
+      }
+      if (scores[sid] !== undefined) {
+        const r = scores[sid];
+        if (Array.isArray(r)) { name = (r as Object[])[0] as string; curScore = (r as Object[])[1] as number; }
+        else {
+          const ro = r as Record<string, Object>;
+          if (ro['name'] !== undefined) name = ro['name'] as string;
+          if (ro['score'] !== undefined) curScore = ro['score'] as number;
+        }
+      }
+    }
+    pun['status'] = 'completed';
+    pun['completion_time'] = new Date().toISOString();
+    pun['result'] = success ? '成功完成' : '未能完成';
+    pun['final_gold'] = finalGold;
+    pun['witness'] = witnessName;
+    pun['witness_id'] = witnessSid;
+
+    let completed = up['completed'] as Record<string, Object>;
+    if (completed === undefined) { completed = {}; up['completed'] = completed; }
+    let done = completed[sid] as Object[];
+    if (!Array.isArray(done)) { done = []; completed[sid] = done; }
+    done.push(JSON.parse(JSON.stringify(pun)) as Object);
+    completed[sid] = done;
+    up['completed'] = completed;
+
+    list.splice(idx, 1);
+    active[sid] = list;
+    up['active'] = active;
+    d['userPunishments'] = up;
+    ClassApi.pushLog(d, '完成惩罚', sid, name, finalGold, curScore,
+      `惩罚: ${pun['name']}, 结果: ${success ? 'success' : 'fail'}, 金币: ${finalGold}`);
+    await ClassApi.save(JSON.stringify(d));
+    return `✓ 惩罚完成，获得 ${finalGold} 金币`;
+  }
+
+  // ---------- 金币兑换 ----------
+
+  static async exchange(sid: string, amount: number, scoreToGold: boolean): Promise<string> {
+    if (sid.length === 0) return '先填学号';
+    if (amount <= 0) return '请输入有效数量';
+    const json = await ClassApi.load();
+    const d = JSON.parse(json) as Record<string, Object>;
+    const scores = d['scores'] as Record<string, Object>;
+    if (scores === undefined || scores[sid] === undefined) return '没有学号 ' + sid;
+    const row = scores[sid];
+    let name = '学号' + sid;
+    let curScore = 0;
+    if (Array.isArray(row)) {
+      const arr = row as Object[];
+      name = arr[0] as string;
+      curScore = arr[1] as number;
+    } else {
+      const o = row as Record<string, Object>;
+      if (o['name'] !== undefined) name = o['name'] as string;
+      if (o['score'] !== undefined) curScore = o['score'] as number;
+    }
+    let golds = d['gold'] as Record<string, Object>;
+    if (golds === undefined) { golds = {}; d['gold'] = golds; }
+    let entry = golds[sid] as Record<string, Object>;
+    if (entry === undefined) { entry = { 'amount': 0 }; golds[sid] = entry; }
+    const curGold = entry['amount'] !== undefined ? entry['amount'] as number : 0;
+    let rate = d['exchangeRate'] as Record<string, Object>;
+    if (rate === undefined) { rate = {}; d['exchangeRate'] = rate; }
+    let s2g = rate['score_to_gold'] !== undefined ? rate['score_to_gold'] as number : 0.1;
+    let g2s = rate['gold_to_score'] !== undefined ? rate['gold_to_score'] as number : 1;
+    if (s2g <= 0) s2g = 0.1;
+    if (g2s <= 0) g2s = 1;
+
+    let gainText = '';
+    if (scoreToGold) {
+      if (amount > curScore) return `学分不足（当前 ${curScore}）`;
+      const gold = amount * s2g;
+      if (Array.isArray(row)) (row as Object[])[1] = curScore - amount;
+      else (row as Record<string, Object>)['score'] = curScore - amount;
+      entry['amount'] = curGold + gold;
+      entry['last_updated'] = ClassApi.nowText();
+      golds[sid] = entry;
+      d['gold'] = golds;
+      ClassApi.pushLog(d, '分数调整', sid, name, -amount, curScore - amount, `兑换金币 ${gold.toFixed(2)}`);
+      gainText = `获得 ${gold.toFixed(2)} 金币`;
+    } else {
+      if (amount > curGold) return `金币不足（当前 ${curGold}）`;
+      const score = amount * g2s;
+      entry['amount'] = curGold - amount;
+      entry['last_updated'] = ClassApi.nowText();
+      golds[sid] = entry;
+      d['gold'] = golds;
+      if (Array.isArray(row)) (row as Object[])[1] = curScore + score;
+      else (row as Record<string, Object>)['score'] = curScore + score;
+      ClassApi.pushLog(d, '分数调整', sid, name, score, curScore + score, `用 ${amount} 金币兑换`);
+      gainText = `获得 ${score.toFixed(2)} 学分`;
+    }
+    s2g = s2g * (0.95 + Math.random() * 0.1);
+    g2s = g2s * (0.95 + Math.random() * 0.1);
+    rate['score_to_gold'] = s2g;
+    rate['gold_to_score'] = g2s;
+    rate['last_updated'] = ClassApi.nowText();
+    d['exchangeRate'] = rate;
+    await ClassApi.save(JSON.stringify(d));
+    return `✓ 兑换成功，${gainText}（新汇率 1 学分 = ${s2g.toFixed(2)} 金币）`;
+  }
+
+  // ---------- 账号 ----------
+
+  static async changeDisplayName(username: string, newName: string): Promise<string> {
+    if (username.length === 0) return '先填用户名';
+    if (newName.trim().length === 0) return '显示名称不能为空';
+    const json = await ClassApi.load();
+    const d = JSON.parse(json) as Record<string, Object>;
+    const users = d['users'] as Record<string, Object>;
+    if (users === undefined || users[username] === undefined) return '找不到用户 ' + username;
+    const u = users[username] as Record<string, Object>;
+    u['display_name'] = newName.trim();
+    users[username] = u;
+    d['users'] = users;
+    await ClassApi.save(JSON.stringify(d));
+    return `✓ 显示名称已改为「${newName}」`;
+  }
+
+  static async changePassword(username: string, oldPass: string, newPass: string, confirm: string): Promise<string> {
+    if (username.length === 0) return '先填用户名';
+    if (newPass !== confirm) return '两次输入的新密码不一致';
+    if (newPass.length < 4) return '新密码长度不能少于 4 位';
+    const json = await ClassApi.load();
+    const d = JSON.parse(json) as Record<string, Object>;
+    const users = d['users'] as Record<string, Object>;
+    if (users === undefined || users[username] === undefined) return '找不到用户 ' + username;
+    const u = users[username] as Record<string, Object>;
+    const stored = u['password'] !== undefined ? u['password'] as string : '';
+    const hash = Sha256.hex(oldPass);
+    const ok = stored.startsWith('hashed:') ? stored.substring(7) === hash : stored === oldPass;
+    if (!ok) return '当前密码错误';
+    u['password'] = 'hashed:' + Sha256.hex(newPass);
+    users[username] = u;
+    d['users'] = users;
+    await ClassApi.save(JSON.stringify(d));
+    return '✓ 密码已修改（sha256 存储）';
+  }
+
+  // ---------- 备份导入 ----------
+
+  static async importBackup(text: string): Promise<string> {
+    if (text.trim().length === 0) return '先粘贴备份 JSON';
+    let incoming: Record<string, Object>;
+    try {
+      const raw = JSON.parse(text) as Record<string, Object>;
+      incoming = raw;
+      if (raw['scores'] === undefined && raw['data'] !== undefined) {
+        incoming = raw['data'] as Record<string, Object>;
+      }
+    } catch (e) {
+      return 'JSON 格式不对';
+    }
+    const json = await ClassApi.load();
+    const d = JSON.parse(json) as Record<string, Object>;
+    let n = 0;
+    Object.keys(incoming).forEach((k: string) => {
+      if (k === 'METADATA') return;
+      const v = incoming[k];
+      if (k === 'logs' && Array.isArray(v)) {
+        const arr = v as Object[];
+        const old = d['logs'] as Object[];
+        const all: Object[] = [];
+        arr.forEach((x: Object) => all.push(x));
+        if (Array.isArray(old)) old.forEach((x: Object) => all.push(x));
+        all.sort((a: Object, b: Object) => {
+          const ta = (a as Record<string, Object>)['timestamp'] !== undefined ? (a as Record<string, Object>)['timestamp'] as string : '';
+          const tb = (b as Record<string, Object>)['timestamp'] !== undefined ? (b as Record<string, Object>)['timestamp'] as string : '';
+          return tb > ta ? 1 : (tb < ta ? -1 : 0);
+        });
+        d['logs'] = all.slice(0, 2000);
+      } else if (v !== undefined && typeof v === 'object' && !Array.isArray(v) && d[k] !== undefined && typeof d[k] === 'object' && !Array.isArray(d[k])) {
+        const target = d[k] as Record<string, Object>;
+        const src = v as Record<string, Object>;
+        Object.keys(src).forEach((k2: string) => { target[k2] = src[k2]; });
+        d[k] = target;
+      } else {
+        d[k] = v;
+      }
+      n++;
+    });
+    await ClassApi.save(JSON.stringify(d));
+    return `✓ 已导入 ${n} 个数据键（日志合并后最多 2000 条）`;
+  }
+
+  /** 惩罚列表（指定学号） */
+  static punLines(json: string, sid: string): string[] {
+    const out: string[] = [];
+    try {
+      const d = JSON.parse(json) as Record<string, Object>;
+      const up = d['userPunishments'] as Record<string, Object>;
+      if (up === undefined) return out;
+      const active = up['active'] as Record<string, Object>;
+      if (active !== undefined && active[sid] !== undefined) {
+        const list = active[sid] as Object[];
+        if (Array.isArray(list)) {
+          list.forEach((v: Object) => {
+            const p = v as Record<string, Object>;
+            out.push(`📋 [${p['id']}] ${p['name']} [${p['rarity']}] 截止 ${p['deadline']} 成功 +${p['success_gold']} / 失败 ${p['fail_gold']}`);
+          });
+        }
+      }
+      const completed = up['completed'] as Record<string, Object>;
+      if (completed !== undefined && completed[sid] !== undefined) {
+        const done = completed[sid] as Object[];
+        if (Array.isArray(done)) {
+          done.forEach((v: Object) => {
+            const p = v as Record<string, Object>;
+            out.push(`🏁 ${p['name']} ${p['result']} ${p['final_gold']} 金币 见证 ${p['witness']}`);
+          });
+        }
+      }
+    } catch (e) {
+      out.push('惩罚数据解析失败');
+    }
+    return out;
+  }
+
+  /** 惩罚池文本 */
+  static punishmentPoolLines(json: string): string[] {
+    const out: string[] = [];
+    try {
+      const d = JSON.parse(json) as Record<string, Object>;
+      const puns = d['punishments'] as Record<string, Object>;
+      if (puns === undefined) return out;
+      const root = puns['punishments'] as Record<string, Object>;
+      if (root === undefined) return out;
+      Object.keys(root).forEach((rarity: string) => {
+        const list = root[rarity] as Object[];
+        if (Array.isArray(list)) {
+          list.forEach((v: Object) => {
+            const p = v as Record<string, Object>;
+            out.push(`[${rarity}] ${p['name']}（概率 ${p['probability']}%）${p['description']}`);
+          });
+        }
+      });
+    } catch (e) {
+      out.push('惩罚池解析失败');
+    }
+    return out;
+  }
+
+  /** 排名：个人 / 分组 / 组内 / 分数分布 */
+  static rankLines(json: string): string[] {
+    const out: string[] = [];
+    try {
+      const rows = ClassApi.rowsOf(json).sort((a: ScoreRow, b: ScoreRow) => b.score - a.score);
+      rows.slice(0, 20).forEach((r: ScoreRow, i: number) => {
+        out.push(`👤 ${i + 1}. ${r.name}（${r.sid}） ${r.score}`);
+      });
+      const d = JSON.parse(json) as Record<string, Object>;
+      const groups = d['groups'] as Record<string, Object>;
+      const scores = d['scores'] as Record<string, Object>;
+      if (groups !== undefined) {
+        const stats: Record<string, Object>[] = [];
+        Object.keys(groups).forEach((g: string) => {
+          const members = groups[g] as Object[];
+          if (!Array.isArray(members)) return;
+          let sum = 0; let cnt = 0;
+          const list: string[] = [];
+          members.forEach((m: Object) => {
+            const sid = m as string;
+            if (sid === '0' || scores === undefined || scores[sid] === undefined) return;
+            const row = scores[sid];
+            let nm = sid; let sc = 0;
+            if (Array.isArray(row)) { nm = (row as Object[])[0] as string; sc = (row as Object[])[1] as number; }
+            else {
+              const o = row as Record<string, Object>;
+              if (o['name'] !== undefined) nm = o['name'] as string;
+              if (o['score'] !== undefined) sc = o['score'] as number;
+            }
+            sum += sc; cnt++;
+            list.push(`${nm} ${sc}`);
+          });
+          if (cnt > 0) stats.push({ 'name': g, 'avg': sum / cnt, 'count': cnt, 'members': list.join('、') });
+        });
+        stats.sort((a: Record<string, Object>, b: Record<string, Object>) =>
+          (b['avg'] as number) - (a['avg'] as number));
+        stats.forEach((s: Record<string, Object>, i: number) => {
+          out.push(`👥 ${i + 1}. ${s['name']} 均分 ${(s['avg'] as number).toFixed(1)} · ${s['count']} 人 · ${s['members']}`);
+        });
+      }
+      const values = rows.map((r: ScoreRow) => r.score);
+      const ranges: number[] = [0, 60, 80, 100, 120, 140, 160, 180, 200, 100000];
+      for (let i = 0; i < ranges.length - 1; i++) {
+        const c = values.filter((v: number) => v >= ranges[i] && v < ranges[i + 1]).length;
+        out.push(`📊 ${ranges[i]}-${ranges[i + 1] === 100000 ? '∞' : ranges[i + 1]} 分: ${c} 人`);
+      }
+      const avg = values.length > 0 ? values.reduce((a: number, b: number) => a + b, 0) / values.length : 0;
+      out.push(`平均分 ${avg.toFixed(2)} · 共 ${values.length} 人`);
+    } catch (e) {
+      out.push('排名数据解析失败');
+    }
+    return out;
+  }
+
+  /** 金币汇率 + 抽奖记录 + 奖励池 */
+  static goldLines(json: string): string[] {
+    const out: string[] = [];
+    try {
+      const d = JSON.parse(json) as Record<string, Object>;
+      const rate = d['exchangeRate'] as Record<string, Object>;
+      if (rate !== undefined) {
+        const s2g = rate['score_to_gold'] !== undefined ? rate['score_to_gold'] as number : 0.1;
+        const g2s = rate['gold_to_score'] !== undefined ? rate['gold_to_score'] as number : 1;
+        out.push(`📈 1 学分 = ${s2g.toFixed(2)} 金币 · 1 金币 = ${g2s.toFixed(2)} 学分 · 更新 ${rate['last_updated']}`);
+      }
+      const logs = d['logs'] as Object[];
+      if (Array.isArray(logs)) {
+        let n = 0;
+        for (const v of logs) {
+          const l = v as Record<string, Object>;
+          const a = l['action'] !== undefined ? l['action'] as string : '';
+          if (a !== '抽奖消耗' && a !== '十连抽消耗') continue;
+          out.push(`🎰 ${l['timestamp']} ${l['student_name']} ${l['reason']}`);
+          if (++n >= 20) break;
+        }
+      }
+      const rewards = d['rewards'] as Record<string, Object>;
+      if (rewards !== undefined) {
+        Object.keys(rewards).forEach((rarity: string) => {
+          if (rarity === 'hidden_rewards') return;
+          const list = rewards[rarity] as Object[];
+          if (!Array.isArray(list)) return;
+          list.forEach((v: Object) => {
+            const r = v as Record<string, Object>;
+            out.push(`🎁 [${rarity}] ${r['name']}（${r['probability']}%）${r['description']}`);
+          });
+        });
+        const hidden = rewards['hidden_rewards'] as Object[];
+        if (Array.isArray(hidden)) {
+          hidden.forEach((v: Object) => {
+            const r = v as Record<string, Object>;
+            out.push(`🎁 [SP] ${r['name']}（${r['probability']}%）${r['description']}`);
+          });
+        }
+      }
+    } catch (e) {
+      out.push('金币数据解析失败');
+    }
+    return out;
+  }
+
+  private static nowText(): string {
+    const d = new Date();
+    const p = (n: number): string => n.toString().padStart(2, '0');
+    return `${d.getFullYear().toString().substring(2)}.${p(d.getMonth() + 1)}.${p(d.getDate())} ` +
+      `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   }
 
   static async journal(sid: number): Promise<string> {

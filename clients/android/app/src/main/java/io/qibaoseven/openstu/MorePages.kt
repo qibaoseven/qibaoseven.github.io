@@ -496,12 +496,87 @@ class MoreViewModel : ViewModel() {
         }
     }
 
-    // ---------- 初始化 ----------
-    fun initHomework(store: Store, students: Int, subjects: List<String>) {
+    // ---------- 惩罚管理 ----------
+    fun drawPunishment(store: Store, sid: String) {
+        val d = data ?: return
         store.applyToApi()
         viewModelScope.launch {
             busy = true
-            val r = withContext(Dispatchers.IO) { Api.initHomework(students, subjects) }
+            message = withContext(Dispatchers.IO) { doDrawPunishment(d, sid.trim()) }
+            busy = false
+            load(store)
+        }
+    }
+
+    fun completePunishment(store: Store, sid: String, punId: String, witnessSid: String, success: Boolean) {
+        val d = data ?: return
+        store.applyToApi()
+        viewModelScope.launch {
+            busy = true
+            message = withContext(Dispatchers.IO) {
+                doCompletePunishment(d, sid.trim(), punId.trim(), witnessSid.trim(), success)
+            }
+            busy = false
+            load(store)
+        }
+    }
+
+    // ---------- 金币兑换 ----------
+    fun exchangeGold(store: Store, sid: String, amount: Double, scoreToGold: Boolean) {
+        val d = data ?: return
+        store.applyToApi()
+        viewModelScope.launch {
+            busy = true
+            message = withContext(Dispatchers.IO) { doExchange(d, sid.trim(), amount, scoreToGold) }
+            busy = false
+            load(store)
+        }
+    }
+
+    // ---------- 账号 ----------
+    fun changeDisplayName(store: Store, username: String, newName: String) {
+        val d = data ?: return
+        store.applyToApi()
+        viewModelScope.launch {
+            busy = true
+            message = withContext(Dispatchers.IO) { doChangeDisplayName(d, username.trim(), newName.trim()) }
+            busy = false
+            load(store)
+        }
+    }
+
+    fun changePassword(store: Store, username: String, oldPass: String, newPass: String, confirm: String) {
+        val d = data ?: return
+        store.applyToApi()
+        viewModelScope.launch {
+            busy = true
+            message = withContext(Dispatchers.IO) {
+                doChangePassword(d, username.trim(), oldPass, newPass, confirm)
+            }
+            busy = false
+            load(store)
+        }
+    }
+
+    // ---------- 备份导入 ----------
+    fun importBackup(store: Store, text: String) {
+        val d = data ?: return
+        store.applyToApi()
+        viewModelScope.launch {
+            busy = true
+            message = withContext(Dispatchers.IO) { doImportBackup(d, text) }
+            busy = false
+            load(store)
+        }
+    }
+
+    // ---------- 初始化 ----------
+    fun initHomework(store: Store, students: Int, subjects: List<String>,
+                     types: Map<Int, List<String>> = emptyMap()) {
+        store.applyToApi()
+        viewModelScope.launch {
+            busy = true
+            val r = withContext(Dispatchers.IO) { Api.initHomework(students, subjects, types) }
             message = when (r) {
                 is Result.Ok -> "✓ 初始化成功：$students 人 × ${subjects.size} 科"
                 is Result.Err -> "初始化失败: ${r.message}"
@@ -510,6 +585,315 @@ class MoreViewModel : ViewModel() {
             load(store)
         }
     }
+
+    // ---------- 惩罚 / 兑换 / 账号 / 备份（实现） ----------
+    private fun doDrawPunishment(base: JSONObject, sid: String): String {
+        if (sid.isEmpty()) return "先填学号"
+        return try {
+            val data = JSONObject(base.toString())
+            val scores = data.optJSONObject("scores") ?: return "班级没有 scores 字段"
+            val row = scores.opt(sid) ?: return "没有这个学号"
+            val (name, score) = scoreOfRow(row)
+            if (score >= 100) return "分数需低于 100 才能抽取惩罚（当前 ${fmt1(score)}）"
+            val pool = mutableListOf<Pair<String, JSONObject>>()
+            val punRoot = data.optJSONObject("punishments")?.optJSONObject("punishments")
+            if (punRoot != null) {
+                val keys = punRoot.keys()
+                while (keys.hasNext()) {
+                    val rarity = keys.next()
+                    val arr = punRoot.optJSONArray(rarity) ?: continue
+                    for (i in 0 until arr.length()) {
+                        val p = arr.optJSONObject(i) ?: continue
+                        repeat(p.optInt("probability", 1).coerceAtLeast(1)) {
+                            pool.add(rarity to JSONObject(p.toString()))
+                        }
+                    }
+                }
+            }
+            if (pool.isEmpty()) return "暂无可用惩罚"
+            val (rarity, pun) = pool[Random.nextInt(pool.size)]
+            val timeArr = pun.optJSONArray("time")
+            val limit = timeArr?.optString(0, "") ?: ""
+            val duration = timeArr?.optString(1, "") ?: ""
+            val cal = java.util.Calendar.getInstance()
+            val days = limit.removeSuffix("d").toIntOrNull()
+            if (limit.endsWith("d") && days != null) cal.add(java.util.Calendar.DAY_OF_MONTH, days)
+            else cal.add(java.util.Calendar.HOUR_OF_DAY, 1)
+            val scoreArr = pun.optJSONArray("score")
+            val succ = (scoreArr?.optDouble(0, 0.0) ?: 0.0) * 10
+            val fail = (scoreArr?.optDouble(1, 0.0) ?: 0.0) * 10
+            val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.getDefault())
+            val nu = JSONObject().apply {
+                put("id", System.currentTimeMillis().toString())
+                put("name", pun.optString("name"))
+                put("description", pun.optString("description"))
+                put("rarity", rarity)
+                put("time_limit", limit)
+                put("task_duration", duration)
+                put("success_gold", succ)
+                put("fail_gold", fail)
+                put("deadline", iso.format(cal.time))
+                put("draw_time", iso.format(Date()))
+                put("status", "active")
+            }
+            val up = data.optJSONObject("userPunishments") ?: JSONObject().apply {
+                put("active", JSONObject()); put("completed", JSONObject())
+            }
+            data.put("userPunishments", up)
+            val active = up.optJSONObject("active") ?: JSONObject().also { up.put("active", it) }
+            val list = active.optJSONArray(sid) ?: JSONArray().also { active.put(sid, it) }
+            list.put(nu)
+            pushLog(data, "抽取惩罚", sid, name, 0.0, score, "抽到: ${pun.optString("name")}")
+            when (val r = Api.saveClassData(data)) {
+                is Result.Ok -> "🎯 抽到【$rarity】${pun.optString("name")}\n" +
+                        "成功 +${fmt1(succ)} 金币 / 失败 ${fmt1(fail)} 金币\n时限 $limit，任务时长 $duration"
+                is Result.Err -> "保存失败: ${r.message}"
+            }
+        } catch (e: Exception) { "抽取失败: ${e.message}" }
+    }
+
+    private fun doCompletePunishment(base: JSONObject, sid: String, punId: String,
+                                     witnessSid: String, success: Boolean): String {
+        if (sid.isEmpty()) return "先填学号"
+        if (punId.isEmpty()) return "先选中一条进行中的惩罚"
+        if (witnessSid.isEmpty()) return "先填见证人学号"
+        return try {
+            val data = JSONObject(base.toString())
+            val up = data.optJSONObject("userPunishments") ?: return "没有惩罚数据"
+            val active = up.optJSONObject("active") ?: return "没有进行中的惩罚"
+            val list = active.optJSONArray(sid) ?: return "没有进行中的惩罚"
+            var pun: JSONObject? = null
+            var idx = -1
+            for (i in 0 until list.length()) {
+                val p = list.optJSONObject(i) ?: continue
+                if (p.optString("id") == punId) { pun = p; idx = i; break }
+            }
+            val found = pun ?: return "找不到这条惩罚"
+            val finalGold = if (success) found.optDouble("success_gold", 0.0) else found.optDouble("fail_gold", 0.0)
+            val entry = goldEntryOf(data, sid)
+            entry.put("amount", entry.optDouble("amount", 0.0) + finalGold)
+            entry.put("last_updated", nowText())
+            val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.getDefault())
+            found.put("status", "completed")
+            found.put("completion_time", iso.format(Date()))
+            found.put("result", if (success) "成功完成" else "未能完成")
+            found.put("final_gold", finalGold)
+            val scores = data.optJSONObject("scores")
+            val witnessRow = scores?.opt(witnessSid)
+            val witnessName = if (witnessRow != null) scoreOfRow(witnessRow).first else "未知"
+            found.put("witness", witnessName)
+            found.put("witness_id", witnessSid)
+            val completed = up.optJSONObject("completed") ?: JSONObject().also { up.put("completed", it) }
+            val doneList = completed.optJSONArray(sid) ?: JSONArray().also { completed.put(sid, it) }
+            doneList.put(JSONObject(found.toString()))
+            list.remove(idx)
+            val (name, score) = scoreOfRow(scores?.opt(sid))
+            pushLog(data, "完成惩罚", sid, name, finalGold, score,
+                "惩罚: ${found.optString("name")}, 结果: ${if (success) "success" else "fail"}, 金币: $finalGold")
+            when (val r = Api.saveClassData(data)) {
+                is Result.Ok -> "✓ 惩罚完成：${found.optString("name")}，获得 ${fmt1(finalGold)} 金币"
+                is Result.Err -> "保存失败: ${r.message}"
+            }
+        } catch (e: Exception) { "完成失败: ${e.message}" }
+    }
+
+    private fun doExchange(base: JSONObject, sid: String, amount: Double, scoreToGold: Boolean): String {
+        if (sid.isEmpty()) return "先填学号"
+        if (amount <= 0) return "请输入有效的数量"
+        return try {
+            val data = JSONObject(base.toString())
+            val scores = data.optJSONObject("scores") ?: return "班级没有 scores 字段"
+            val row = scores.opt(sid) ?: return "没有这个学号"
+            val (name, curScore) = scoreOfRow(row)
+            val entry = goldEntryOf(data, sid)
+            val curGold = entry.optDouble("amount", 0.0)
+            val rate = data.optJSONObject("exchangeRate") ?: JSONObject().also { data.put("exchangeRate", it) }
+            var s2g = rate.optDouble("score_to_gold", 0.1)
+            var g2s = rate.optDouble("gold_to_score", 1.0)
+            if (s2g <= 0.0) s2g = 0.1
+            if (g2s <= 0.0) g2s = 1.0
+            val gainText: String
+            if (scoreToGold) {
+                if (amount > curScore) return "学分不足（当前 ${fmt1(curScore)}）"
+                val gold = amount * s2g
+                setRowScore(row, curScore - amount)
+                entry.put("amount", curGold + gold)
+                pushLog(data, "分数调整", sid, name, -amount, curScore - amount, "兑换金币 ${fmt2(gold)}")
+                gainText = "获得 ${fmt2(gold)} 金币"
+            } else {
+                if (amount > curGold) return "金币不足（当前 ${fmt1(curGold)}）"
+                val score = amount * g2s
+                entry.put("amount", curGold - amount)
+                setRowScore(row, curScore + score)
+                pushLog(data, "分数调整", sid, name, score, curScore + score, "用 ${fmt1(amount)} 金币兑换")
+                gainText = "获得 ${fmt2(score)} 学分"
+            }
+            entry.put("last_updated", nowText())
+            s2g *= 0.95 + Random.nextDouble() * 0.1
+            g2s *= 0.95 + Random.nextDouble() * 0.1
+            rate.put("score_to_gold", s2g)
+            rate.put("gold_to_score", g2s)
+            rate.put("last_updated", nowText())
+            when (val r = Api.saveClassData(data)) {
+                is Result.Ok -> "✓ 兑换成功，$gainText（新汇率 1 学分 = ${fmt2(s2g)} 金币）"
+                is Result.Err -> "保存失败: ${r.message}"
+            }
+        } catch (e: Exception) { "兑换失败: ${e.message}" }
+    }
+
+    private fun doChangeDisplayName(base: JSONObject, username: String, newName: String): String {
+        if (username.isEmpty()) return "先填用户名"
+        if (newName.isEmpty()) return "显示名称不能为空"
+        return try {
+            val data = JSONObject(base.toString())
+            val users = data.optJSONObject("users") ?: return "班级数据里没有 users"
+            val u = users.optJSONObject(username) ?: return "找不到用户 $username"
+            u.put("display_name", newName)
+            when (val r = Api.saveClassData(data)) {
+                is Result.Ok -> "✓ 显示名称已改为「$newName」"
+                is Result.Err -> "保存失败: ${r.message}"
+            }
+        } catch (e: Exception) { "修改失败: ${e.message}" }
+    }
+
+    private fun doChangePassword(base: JSONObject, username: String, oldPass: String,
+                                 newPass: String, confirm: String): String {
+        if (username.isEmpty()) return "先填用户名"
+        if (newPass != confirm) return "两次输入的新密码不一致"
+        if (newPass.length < 4) return "新密码长度不能少于 4 位"
+        return try {
+            val data = JSONObject(base.toString())
+            val users = data.optJSONObject("users") ?: return "班级数据里没有 users"
+            val u = users.optJSONObject(username) ?: return "找不到用户 $username"
+            val stored = u.optString("password")
+            val ok = if (stored.startsWith("hashed:")) stored.removePrefix("hashed:") == Api.sha256Hex(oldPass)
+                     else stored == oldPass
+            if (!ok) return "当前密码错误"
+            u.put("password", "hashed:" + Api.sha256Hex(newPass))
+            when (val r = Api.saveClassData(data)) {
+                is Result.Ok -> "✓ 密码已修改（sha256 存储）"
+                is Result.Err -> "保存失败: ${r.message}"
+            }
+        } catch (e: Exception) { "修改失败: ${e.message}" }
+    }
+
+    private fun doImportBackup(base: JSONObject, text: String): String {
+        if (text.isBlank()) return "先粘贴备份 JSON"
+        return try {
+            var incoming = JSONObject(text.trim())
+            if (!incoming.has("scores") && incoming.optJSONObject("data") != null) {
+                incoming = incoming.optJSONObject("data")!!
+            }
+            val data = JSONObject(base.toString())
+            val merged = mergeBackup(data, incoming)
+            when (val r = Api.saveClassData(data)) {
+                is Result.Ok -> "✓ 已导入 $merged 个数据键（日志已按时间合并，最多 2000 条）"
+                is Result.Err -> "保存失败: ${r.message}"
+            }
+        } catch (e: Exception) { "导入失败，JSON 格式不对：${e.message}" }
+    }
+
+    private fun mergeBackup(target: JSONObject, incoming: JSONObject): Int {
+        var n = 0
+        val keys = incoming.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (k == "METADATA") continue
+            val v = incoming.opt(k)
+            val old = target.opt(k)
+            if (k == "logs" && v is JSONArray) {
+                val all = mutableListOf<JSONObject>()
+                for (i in 0 until v.length()) v.optJSONObject(i)?.let { all.add(it) }
+                if (old is JSONArray) for (i in 0 until old.length()) old.optJSONObject(i)?.let { all.add(it) }
+                all.sortByDescending { it.optString("timestamp") }
+                val arr = JSONArray()
+                all.take(2000).forEach { arr.put(it) }
+                target.put(k, arr)
+            } else if (v is JSONObject && old is JSONObject) {
+                val sub = v.keys()
+                while (sub.hasNext()) {
+                    val k2 = sub.next()
+                    old.put(k2, v.opt(k2))
+                }
+            } else {
+                target.put(k, v)
+            }
+            n++
+        }
+        return n
+    }
+}
+
+// ==================== 通用小工具 ====================
+
+/** 兼容网页的两种 scores 结构：[姓名, 分数] 与 {name, score} */
+private fun scoreOfRow(row: Any?): Pair<String, Double> = when (row) {
+    is JSONArray -> row.optString(0, "未知") to row.optDouble(1, 0.0)
+    is JSONObject -> row.optString("name", "未知") to row.optDouble("score", 0.0)
+    else -> "未知" to 0.0
+}
+
+private fun setRowScore(row: Any?, value: Double) {
+    when (row) {
+        is JSONArray -> row.put(1, value)
+        is JSONObject -> row.put("score", value)
+        else -> {}
+    }
+}
+
+private fun goldEntryOf(data: JSONObject, sid: String): JSONObject {
+    val goldObj = data.optJSONObject("gold") ?: JSONObject().also { data.put("gold", it) }
+    return goldObj.optJSONObject(sid)
+        ?: JSONObject().put("amount", 0.0).also { goldObj.put(sid, it) }
+}
+
+private fun nowText(): String =
+    SimpleDateFormat("yy.MM.dd HH:mm:ss.SSS", Locale.US).format(Date())
+
+private fun fmt1(v: Double): String = String.format(Locale.US, "%.1f", v)
+private fun fmt2(v: Double): String = String.format(Locale.US, "%.2f", v)
+
+/** 与网页 addLog 一致：新日志放最前，最多 2000 条 */
+private fun pushLog(data: JSONObject, action: String, sid: String, name: String,
+                    change: Double, current: Double, reason: String) {
+    val logs = data.optJSONArray("logs") ?: JSONArray()
+    val arr = JSONArray()
+    arr.put(JSONObject().apply {
+        put("timestamp", nowText())
+        put("action", action)
+        put("student_id", sid)
+        put("student_name", name)
+        put("score_change", change)
+        put("current_score", current)
+        put("reason", reason)
+        put("page", "android")
+        put("user_role", "teacher")
+    })
+    for (i in 0 until minOf(logs.length(), 1999)) arr.put(logs.get(i))
+    data.put("logs", arr)
+}
+
+/** 分组统计：组名 → (平均分, 有效成员数)，与网页 showGroupRanking 同口径 */
+private fun groupStats(data: JSONObject?): List<Pair<String, Pair<Double, Int>>> {
+    val out = mutableListOf<Pair<String, Pair<Double, Int>>>()
+    val groups = data?.optJSONObject("groups") ?: return out
+    val scores = data.optJSONObject("scores")
+    val keys = groups.keys()
+    while (keys.hasNext()) {
+        val g = keys.next()
+        val members = groups.optJSONArray(g) ?: continue
+        var sum = 0.0
+        var cnt = 0
+        for (i in 0 until members.length()) {
+            val sid = members.optString(i)
+            if (sid == "0") continue
+            val row = scores?.opt(sid) ?: continue
+            sum += scoreOfRow(row).second
+            cnt++
+        }
+        if (cnt > 0) out.add(g to (sum / cnt to cnt))
+    }
+    return out.sortedByDescending { it.second.first }
 }
 
 // ==================== 界面 ====================
@@ -536,16 +920,18 @@ fun MoreScreen(store: Store, vm: MoreViewModel, roster: List<Student>, onBack: (
 
         val entries = listOf(
             "scores" to "📊 分数榜 / 加减分",
-            "gold" to "💰 金币 / 🎰 抽奖",
+            "rank" to "🏆 排名 / 分组榜 / 分数分布",
+            "gold" to "💰 金币 / 兑换 / 🎰 抽奖",
+            "punishment" to "🎯 惩罚管理",
             "journal" to "📖 学生历程",
             "logs" to "📋 操作日志",
             "groups" to "👥 分组",
-            "init" to "📚 作业初始化 / 种类",
+            "init" to "📚 作业初始化 / 科目种类",
             "positions" to "👔 职位 / 工资",
             "exam" to "📝 考试分数",
             "report" to "📋 每日汇报",
-            "backup" to "💾 数据备份",
-            "account" to "🔑 账号 / 连接",
+            "backup" to "💾 数据备份 / 导入",
+            "account" to "🔑 账号（改名 / 改密）",
             "autoEvents" to "⚡ 自动事件",
         )
 
@@ -562,7 +948,9 @@ fun MoreScreen(store: Store, vm: MoreViewModel, roster: List<Student>, onBack: (
         } else {
             when (section) {
                 "scores" -> ScoreBoard(store, vm, roster, true)
+                "rank" -> RankPanel(vm)
                 "gold" -> GoldAndGacha(store, vm, roster)
+                "punishment" -> PunishmentPanel(store, vm)
                 "journal" -> JournalPanel(store, roster)
                 "logs" -> LogsPanel(vm)
                 "groups" -> GroupsPanel(store, vm)
@@ -570,8 +958,8 @@ fun MoreScreen(store: Store, vm: MoreViewModel, roster: List<Student>, onBack: (
                 "positions" -> PositionsPanel(store, vm)
                 "exam" -> ExamPanel(store, vm)
                 "report" -> ReportPanel(store, vm)
-                "backup" -> BackupPanel(vm)
-                "account" -> AccountPanel(store)
+                "backup" -> BackupPanel(store, vm)
+                "account" -> AccountPanel(store, vm)
                 "autoEvents" -> AutoEventsPanel(store, vm)
             }
             TextButton(onClick = { section = null }) { Text("← 回到更多功能") }
@@ -646,19 +1034,44 @@ private fun ScoreBoard(store: Store, vm: MoreViewModel, roster: List<Student>, s
 @Composable
 private fun GoldAndGacha(store: Store, vm: MoreViewModel, roster: List<Student>) {
     var sid by remember { mutableStateOf(roster.firstOrNull()?.id?.toString() ?: "") }
+    var amount by remember { mutableStateOf("10") }
+    val rows = scoresOf(vm.data).sortedByDescending { goldOf(vm.data, it.first) }
+    val rate = vm.data?.optJSONObject("exchangeRate")
+    val s2g = rate?.optDouble("score_to_gold", 0.1) ?: 0.1
+    val g2s = rate?.optDouble("gold_to_score", 1.0) ?: 1.0
     Column(Modifier.verticalScroll(rememberScrollState())) {
         Text("金币榜", fontWeight = FontWeight.Medium)
-        val rows = scoresOf(vm.data).sortedByDescending { goldOf(vm.data, it.first) }
         rows.take(20).forEachIndexed { i, (id, name, _) ->
             ListItem(
                 headlineContent = { Text("${i + 1}. $name") },
                 supportingContent = { Text("学号 $id", style = MaterialTheme.typography.bodySmall) },
-                trailingContent = { Text("%.1f".format(goldOf(vm.data, id)), fontWeight = FontWeight.Bold) }
+                trailingContent = { Text(fmt1(goldOf(vm.data, id)), fontWeight = FontWeight.Bold) }
             )
             HorizontalDivider()
         }
 
         Spacer(Modifier.height(12.dp))
+        Text("金币兑换", fontWeight = FontWeight.Medium)
+        Text("1 学分 = ${fmt2(s2g)} 金币 · 1 金币 = ${fmt2(g2s)} 学分\n最后更新: " +
+            (rate?.optString("last_updated")?.ifEmpty { "未知" } ?: "未知"),
+            style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(sid, { sid = it }, label = { Text("学号") }, singleLine = true, modifier = Modifier.width(120.dp))
+            OutlinedTextField(amount, { amount = it }, label = { Text("数量") }, singleLine = true, modifier = Modifier.width(100.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { vm.exchangeGold(store, sid, amount.toDoubleOrNull() ?: 0.0, true) }) {
+                Text("学分→金币", style = MaterialTheme.typography.labelMedium)
+            }
+            OutlinedButton(onClick = { vm.exchangeGold(store, sid, amount.toDoubleOrNull() ?: 0.0, false) }) {
+                Text("金币→学分", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+        Text("该学号金币: ${fmt1(goldOf(vm.data, sid))} · 学分: " +
+            fmt1(scoresOf(vm.data).firstOrNull { it.first == sid }?.third ?: 0.0),
+            style = MaterialTheme.typography.bodySmall)
+
+        Spacer(Modifier.height(14.dp))
         Text("抽奖（周五 12:00 后开放 · 单抽 160 / 十连 1600）", fontWeight = FontWeight.Medium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(sid, { sid = it }, label = { Text("学号") }, singleLine = true, modifier = Modifier.width(120.dp))
@@ -667,6 +1080,234 @@ private fun GoldAndGacha(store: Store, vm: MoreViewModel, roster: List<Student>)
         }
         Text("奖励池来自班级数据的 rewards（按 probability 加权），抽到的学分直接加到该学生。",
             style = MaterialTheme.typography.bodySmall)
+
+        Spacer(Modifier.height(14.dp))
+        Text("抽奖记录", fontWeight = FontWeight.Medium)
+        val logs = vm.data?.optJSONArray("logs")
+        var shown = 0
+        if (logs != null) {
+            for (i in 0 until logs.length()) {
+                if (shown >= 30) break
+                val l = logs.optJSONObject(i) ?: continue
+                val act = l.optString("action")
+                if (act != "抽奖消耗" && act != "十连抽消耗") continue
+                shown++
+                ListItem(
+                    headlineContent = { Text("$act · ${l.optString("student_name")}") },
+                    supportingContent = { Text("${l.optString("timestamp")} · ${l.optString("reason")}",
+                        style = MaterialTheme.typography.bodySmall) },
+                    trailingContent = { Text(fmt1(l.optDouble("score_change")) + " 金币") }
+                )
+                HorizontalDivider()
+            }
+        }
+        if (shown == 0) Text("（暂无抽奖记录）", style = MaterialTheme.typography.bodySmall)
+
+        Spacer(Modifier.height(14.dp))
+        Text("奖励预览", fontWeight = FontWeight.Medium)
+        val rewards = vm.data?.optJSONObject("rewards")
+        if (rewards == null) {
+            Text("（暂无奖励数据）", style = MaterialTheme.typography.bodySmall)
+        } else {
+            val keys = rewards.keys()
+            while (keys.hasNext()) {
+                val rarity = keys.next()
+                if (rarity == "hidden_rewards") continue
+                val arr = rewards.optJSONArray(rarity) ?: continue
+                for (i in 0 until arr.length()) {
+                    val r = arr.optJSONObject(i) ?: continue
+                    ListItem(
+                        headlineContent = { Text("$rarity · ${r.optString("name")}") },
+                        supportingContent = { Text("${r.optString("description")} · 概率 ${r.optInt("probability")}%",
+                            style = MaterialTheme.typography.bodySmall) }
+                    )
+                    HorizontalDivider()
+                }
+            }
+            val hidden = rewards.optJSONArray("hidden_rewards")
+            if (hidden != null) {
+                for (i in 0 until hidden.length()) {
+                    val r = hidden.optJSONObject(i) ?: continue
+                    ListItem(
+                        headlineContent = { Text("SP · ${r.optString("name")}") },
+                        supportingContent = { Text("${r.optString("description")} · 概率 ${r.optInt("probability")}%",
+                            style = MaterialTheme.typography.bodySmall) }
+                    )
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RankPanel(vm: MoreViewModel) {
+    val rows = scoresOf(vm.data).sortedByDescending { it.third }
+    val groups = groupStats(vm.data)
+    val scores = rows.map { it.third }
+    val ranges = listOf(
+        0.0 to 60.0, 60.0 to 80.0, 80.0 to 100.0, 100.0 to 120.0, 120.0 to 140.0,
+        140.0 to 160.0, 160.0 to 180.0, 180.0 to 200.0, 200.0 to Double.MAX_VALUE
+    )
+    val labels = listOf("0-60分", "60-80分", "80-100分", "100-120分", "120-140分",
+        "140-160分", "160-180分", "180-200分", "200分以上")
+    val counts = ranges.map { (a, b) -> scores.count { it >= a && it < b } }
+    val maxCount = counts.maxOrNull()?.coerceAtLeast(1) ?: 1
+
+    Column(Modifier.verticalScroll(rememberScrollState())) {
+        Text("个人排名 TOP 20", fontWeight = FontWeight.Medium)
+        rows.take(20).forEachIndexed { i, (sid, name, score) ->
+            ListItem(
+                headlineContent = { Text("${i + 1}. $name") },
+                supportingContent = { Text("学号 $sid", style = MaterialTheme.typography.bodySmall) },
+                trailingContent = { Text(fmt1(score), fontWeight = FontWeight.Bold) }
+            )
+            HorizontalDivider()
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text("分组排名（按平均分）", fontWeight = FontWeight.Medium)
+        if (groups.isEmpty()) Text("（还没有分组）", style = MaterialTheme.typography.bodySmall)
+        groups.forEachIndexed { i, item ->
+            val name = item.first
+            val avg = item.second.first
+            val count = item.second.second
+            ListItem(
+                headlineContent = { Text("${i + 1}. $name") },
+                supportingContent = { Text("$count 人 · 总分 ${fmt1(avg * count)}", style = MaterialTheme.typography.bodySmall) },
+                trailingContent = { Text("均分 ${fmt1(avg)}", fontWeight = FontWeight.Bold) }
+            )
+            HorizontalDivider()
+        }
+
+        if (groups.isNotEmpty()) {
+            Spacer(Modifier.height(14.dp))
+            Text("组内排名", fontWeight = FontWeight.Medium)
+            groups.forEach { item ->
+                val g = item.first
+                Text("「$g」", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                val members = vm.data?.optJSONObject("groups")?.optJSONArray(g)
+                val list = mutableListOf<Triple<String, String, Double>>()
+                if (members != null) {
+                    for (i in 0 until members.length()) {
+                        val sid2 = members.optString(i)
+                        if (sid2 == "0") continue
+                        val row = vm.data?.optJSONObject("scores")?.opt(sid2) ?: continue
+                        val (nm, sc) = scoreOfRow(row)
+                        list.add(Triple(sid2, nm, sc))
+                    }
+                }
+                list.sortedByDescending { it.third }.forEachIndexed { idx, m ->
+                    Text("  ${idx + 1}. ${m.second}（${m.first}） ${fmt1(m.third)}",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text("分数分布（共 ${scores.size} 人）", fontWeight = FontWeight.Medium)
+        counts.forEachIndexed { i, c ->
+            Text("${labels[i]}  $c 人  " + "█".repeat((c.toFloat() / maxCount * 20).toInt()),
+                style = MaterialTheme.typography.bodySmall)
+        }
+        Text("平均分 " + fmt2(if (scores.isEmpty()) 0.0 else scores.average()), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun PunishmentPanel(store: Store, vm: MoreViewModel) {
+    val rows = scoresOf(vm.data)
+    var sid by remember { mutableStateOf(rows.firstOrNull()?.first ?: "") }
+    var punId by remember { mutableStateOf("") }
+    var witness by remember { mutableStateOf("") }
+    var success by remember { mutableStateOf(true) }
+
+    val up = vm.data?.optJSONObject("userPunishments")
+    val active = up?.optJSONObject("active")?.optJSONArray(sid)
+    val done = up?.optJSONObject("completed")?.optJSONArray(sid)
+    val score = rows.firstOrNull { it.first == sid }?.third ?: 0.0
+    val poolRoot = vm.data?.optJSONObject("punishments")?.optJSONObject("punishments")
+
+    Column(Modifier.verticalScroll(rememberScrollState())) {
+        OutlinedTextField(sid, { sid = it }, label = { Text("学号") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Text("当前分数 ${fmt1(score)} · 只有低于 100 分才能抽取惩罚",
+            style = MaterialTheme.typography.bodySmall)
+        Spacer(Modifier.height(6.dp))
+        Button(onClick = { vm.drawPunishment(store, sid) }) { Text("🎲 抽取惩罚") }
+
+        Spacer(Modifier.height(14.dp))
+        Text("📋 进行中的惩罚（点一条填入下方 ID）", fontWeight = FontWeight.Medium)
+        if (active == null || active.length() == 0) {
+            Text("（暂无）", style = MaterialTheme.typography.bodySmall)
+        } else {
+            for (i in 0 until active.length()) {
+                val p = active.optJSONObject(i) ?: continue
+                ListItem(
+                    headlineContent = { Text("${p.optString("name")} · ${p.optString("rarity")}") },
+                    supportingContent = {
+                        Text("${p.optString("description")}\n截止 ${p.optString("deadline")} · 成功 +${fmt1(p.optDouble("success_gold"))} / 失败 ${fmt1(p.optDouble("fail_gold"))} 金币",
+                            style = MaterialTheme.typography.bodySmall)
+                    },
+                    modifier = Modifier.clickable { punId = p.optString("id") }
+                )
+                HorizontalDivider()
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text("✅ 完成惩罚", fontWeight = FontWeight.Medium)
+        OutlinedTextField(punId, { punId = it }, label = { Text("惩罚 ID（点上面一条自动填）") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(witness, { witness = it }, label = { Text("见证人学号") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = success, onClick = { success = true }, label = { Text("成功完成") })
+            FilterChip(selected = !success, onClick = { success = false }, label = { Text("未能完成") })
+        }
+        Button(onClick = { vm.completePunishment(store, sid, punId, witness, success) }) { Text("确认完成") }
+
+        Spacer(Modifier.height(14.dp))
+        Text("🏁 已完成", fontWeight = FontWeight.Medium)
+        if (done == null || done.length() == 0) {
+            Text("（暂无）", style = MaterialTheme.typography.bodySmall)
+        } else {
+            for (i in 0 until done.length()) {
+                val p = done.optJSONObject(i) ?: continue
+                ListItem(
+                    headlineContent = { Text(p.optString("name")) },
+                    supportingContent = {
+                        Text("${p.optString("result")} · ${fmt1(p.optDouble("final_gold"))} 金币 · 见证 ${p.optString("witness")}",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                )
+                HorizontalDivider()
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text("📚 惩罚池", fontWeight = FontWeight.Medium)
+        if (poolRoot == null) {
+            Text("（班级数据里没有 punishments）", style = MaterialTheme.typography.bodySmall)
+        } else {
+            val keys = poolRoot.keys()
+            while (keys.hasNext()) {
+                val rarity = keys.next()
+                val arr = poolRoot.optJSONArray(rarity) ?: continue
+                Text("$rarity 稀有度", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                for (i in 0 until arr.length()) {
+                    val p = arr.optJSONObject(i) ?: continue
+                    val t = p.optJSONArray("time")
+                    ListItem(
+                        headlineContent = { Text("${p.optString("name")}（概率 ${p.optInt("probability")}%）") },
+                        supportingContent = {
+                            Text("${p.optString("description")}\n时限 ${t?.optString(0) ?: ""} · 任务时长 ${t?.optString(1) ?: ""}",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    )
+                    HorizontalDivider()
+                }
+            }
+        }
     }
 }
 
@@ -787,23 +1428,62 @@ private fun GroupsPanel(store: Store, vm: MoreViewModel) {
 @Composable
 private fun InitPanel(store: Store, vm: MoreViewModel) {
     var count by remember { mutableStateOf("51") }
-    var subjects by remember { mutableStateOf("语文,数学") }
+    val subjects = remember { mutableStateListOf("语文", "数学") }
+    val typesText = remember { mutableStateMapOf("语文" to "", "数学" to "") }
+    var newSubject by remember { mutableStateOf("") }
 
     Column(Modifier.verticalScroll(rememberScrollState())) {
         Text("⚠ 初始化会重建作业数据（学生数 × 科目），已有作业记录会清空。", color = MaterialTheme.colorScheme.error,
             style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(count, { count = it }, label = { Text("学生数") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(subjects, { subjects = it }, label = { Text("科目（逗号分隔）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+
         Spacer(Modifier.height(8.dp))
+        Text("科目与作业种类", fontWeight = FontWeight.Medium)
+        Text("种类用逗号分隔；留空表示该科按「整科已交」计。可增删科目与种类。",
+            style = MaterialTheme.typography.bodySmall)
+        subjects.forEach { s ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(s, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                TextButton(onClick = { subjects.remove(s); typesText.remove(s) }) { Text("删除") }
+            }
+            OutlinedTextField(
+                typesText[s] ?: "",
+                { typesText[s] = it },
+                label = { Text("$s 的作业种类，如：单元卷,练习册") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(start = 12.dp)
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(newSubject, { newSubject = it }, label = { Text("新增科目名") },
+                singleLine = true, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = {
+                val n = newSubject.trim()
+                if (n.isNotEmpty() && !subjects.contains(n)) {
+                    subjects.add(n); typesText[n] = ""; newSubject = ""
+                }
+            }) { Text("➕ 添加") }
+        }
+
+        Spacer(Modifier.height(10.dp))
         Button(onClick = {
             val n = count.toIntOrNull() ?: return@Button
-            val subs = subjects.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            if (n > 0 && subs.isNotEmpty()) vm.initHomework(store, n, subs)
+            val names = subjects.map { it.trim() }.filter { it.isNotEmpty() }
+            if (n <= 0 || names.isEmpty()) return@Button
+            val types = mutableMapOf<Int, List<String>>()
+            names.forEachIndexed { i, s ->
+                val list = (typesText[s] ?: "").split(',', '，', '、', '|')
+                    .map { it.trim() }.filter { it.isNotEmpty() }
+                if (list.isNotEmpty()) types[i] = list
+            }
+            vm.initHomework(store, n, names, types)
         }) { Text("执行初始化") }
 
         Spacer(Modifier.height(16.dp))
-        Text("已配置的作业种类", fontWeight = FontWeight.Medium)
+        Text("服务器上已配置的作业种类", fontWeight = FontWeight.Medium)
         val types = vm.meta?.optJSONObject("types")
         if (types == null || types.length() == 0) {
             Text("（没配种类：所有科目按“整科已交”计）", style = MaterialTheme.typography.bodySmall)
@@ -816,7 +1496,7 @@ private fun InitPanel(store: Store, vm: MoreViewModel) {
                 val nm = subjNames?.optString(k) ?: "科目$k"
                 ListItem(
                     headlineContent = { Text(nm) },
-                    supportingContent = { Text((0 until arr.length()).joinToString(" ") { "$it=${arr.optString(it)}" },
+                    supportingContent = { Text((0 until arr.length()).joinToString("、") { arr.optString(it) },
                         style = MaterialTheme.typography.bodySmall) }
                 )
                 HorizontalDivider()
@@ -946,8 +1626,9 @@ private fun ReportPanel(store: Store, vm: MoreViewModel) {
 }
 
 @Composable
-private fun BackupPanel(vm: MoreViewModel) {
+private fun BackupPanel(store: Store, vm: MoreViewModel) {
     val clip = androidx.compose.ui.platform.LocalClipboardManager.current
+    var importText by remember { mutableStateOf("") }
     val json = vm.data?.toString() ?: ""
     Column(Modifier.verticalScroll(rememberScrollState())) {
         Text("整班数据 ${json.length} 字节", fontWeight = FontWeight.Medium)
@@ -959,11 +1640,30 @@ private fun BackupPanel(vm: MoreViewModel) {
         }
         Spacer(Modifier.height(8.dp))
         Text(json.take(600) + if (json.length > 600) "…" else "", style = MaterialTheme.typography.bodySmall)
+
+        Spacer(Modifier.height(16.dp))
+        Text("导入备份", fontWeight = FontWeight.Medium)
+        Text("粘贴网页「导出数据」得到的 JSON；兼容 {data:{...}} 外包裹。会与当前班级数据合并后整包保存。",
+            style = MaterialTheme.typography.bodySmall)
+        OutlinedTextField(importText, { importText = it },
+            label = { Text("粘贴备份 JSON") }, modifier = Modifier.fillMaxWidth().height(140.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { vm.importBackup(store, importText) }) { Text("导入并保存") }
+            OutlinedButton(onClick = { importText = "" }) { Text("清空") }
+        }
+        vm.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     }
 }
 
 @Composable
-private fun AccountPanel(store: Store) {
+private fun AccountPanel(store: Store, vm: MoreViewModel) {
+    var username by remember { mutableStateOf("") }
+    var displayName by remember { mutableStateOf("") }
+    var oldPass by remember { mutableStateOf("") }
+    var newPass by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    val users = vm.data?.optJSONObject("users")
+
     Column(Modifier.verticalScroll(rememberScrollState())) {
         ListItem(headlineContent = { Text("服务器") }, trailingContent = { Text(store.server) })
         HorizontalDivider()
@@ -972,7 +1672,40 @@ private fun AccountPanel(store: Store) {
         ListItem(headlineContent = { Text("密码") },
             trailingContent = { Text(if (store.password.isEmpty()) "未设置" else "已设置") })
         HorizontalDivider()
-        Text("要改这些去「配置」页；账号权限（root/admin/user）由网页端角色决定，移动端不单独维护。",
+
+        Spacer(Modifier.height(12.dp))
+        Text("账号信息（来自班级数据的 users）", fontWeight = FontWeight.Medium)
+        if (users == null || users.length() == 0) {
+            Text("（班级数据里没有 users）", style = MaterialTheme.typography.bodySmall)
+        } else {
+            val keys = users.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val u = users.optJSONObject(k) ?: continue
+                ListItem(
+                    headlineContent = { Text("${u.optString("avatar", "👤")} ${u.optString("display_name", k)}") },
+                    supportingContent = { Text("用户名 $k · 角色 ${u.optString("role", "user")} · 学号 ${u.optString("student_id", "无")}",
+                        style = MaterialTheme.typography.bodySmall) }
+                )
+                HorizontalDivider()
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text("修改显示名称", fontWeight = FontWeight.Medium)
+        OutlinedTextField(username, { username = it }, label = { Text("用户名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(displayName, { displayName = it }, label = { Text("新显示名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Button(onClick = { vm.changeDisplayName(store, username, displayName) }) { Text("保存显示名称") }
+
+        Spacer(Modifier.height(14.dp))
+        Text("修改密码", fontWeight = FontWeight.Medium)
+        OutlinedTextField(oldPass, { oldPass = it }, label = { Text("当前密码") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(newPass, { newPass = it }, label = { Text("新密码（至少 4 位）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(confirm, { confirm = it }, label = { Text("确认新密码") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Button(onClick = { vm.changePassword(store, username, oldPass, newPass, confirm) }) { Text("保存新密码") }
+
+        vm.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        Text("用户名要与班级数据 users 里的键一致；密码统一以 hashed:<sha256> 存储，兼容旧的明文密码校验。",
             style = MaterialTheme.typography.bodySmall)
     }
 }

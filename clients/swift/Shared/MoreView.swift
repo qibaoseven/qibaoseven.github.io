@@ -373,16 +373,292 @@ final class MoreStore: ObservableObject {
         message = "✓ 已添加「\(name)」"
     }
 
-    func initHomework(students: Int, subjects: [String]) async {
+    func initHomework(students: Int, subjects: [String], types: [Int: [String]] = [:]) async {
         let a = ApiClient()
         await a.configure(cfg.server, cfg.classId, cfg.password)
         loading = true; defer { loading = false }
         do {
-            try await a.initHomework(students: students, subjects: subjects)
+            try await a.initHomework(students: students, subjects: subjects, types: types)
             message = "✓ 初始化 \(students) 人 × \(subjects.count) 科"
             await load()
         } catch { message = "初始化失败: \(error.localizedDescription)" }
     }
+
+    // MARK: 惩罚管理
+
+    func drawPunishment(sid: String) async {
+        guard !sid.isEmpty else { message = "先填学号"; return }
+        var d = data
+        guard let scores = d["scores"] as? [String: Any], let row = scores[sid] else {
+            message = "没有学号 \(sid)"; return
+        }
+        let (name, score) = Self.scoreValue(row)
+        guard score < 100 else { message = "分数需低于 100 才能抽（当前 \(Self.fmt1(score))）"; return }
+
+        var pool: [(String, [String: Any])] = []
+        if let root = (d["punishments"] as? [String: Any])?["punishments"] as? [String: Any] {
+            for (rarity, v) in root {
+                guard let list = v as? [[String: Any]] else { continue }
+                for p in list {
+                    let w = max((p["probability"] as? NSNumber)?.intValue ?? 1, 1)
+                    for _ in 0..<w { pool.append((rarity, p)) }
+                }
+            }
+        }
+        guard !pool.isEmpty else { message = "暂无可用惩罚"; return }
+        let pick = pool[Int.random(in: 0..<pool.count)]
+        let rarity = pick.0
+        let pun = pick.1
+
+        let timeArr = pun["time"] as? [Any] ?? []
+        let limit = timeArr.count > 0 ? (timeArr[0] as? String ?? "") : ""
+        let duration = timeArr.count > 1 ? (timeArr[1] as? String ?? "") : ""
+        var deadline = Date().addingTimeInterval(3600)
+        if limit.hasSuffix("d"), let days = Int(limit.dropLast()) {
+            deadline = Calendar.current.date(byAdding: .day, value: days, to: Date()) ?? deadline
+        }
+        let scoreArr = pun["score"] as? [Any] ?? []
+        let succ = ((scoreArr.count > 0 ? (scoreArr[0] as? NSNumber)?.doubleValue : 0) ?? 0) * 10
+        let fail = ((scoreArr.count > 1 ? (scoreArr[1] as? NSNumber)?.doubleValue : 0) ?? 0) * 10
+
+        var up = d["userPunishments"] as? [String: Any] ?? ["active": [String: Any](), "completed": [String: Any]()]
+        var active = up["active"] as? [String: Any] ?? [:]
+        var list = active[sid] as? [[String: Any]] ?? []
+        list.append([
+            "id": "\(Int(Date().timeIntervalSince1970 * 1000))",
+            "name": pun["name"] as? String ?? "",
+            "description": pun["description"] as? String ?? "",
+            "rarity": rarity,
+            "time_limit": limit,
+            "task_duration": duration,
+            "success_gold": succ,
+            "fail_gold": fail,
+            "deadline": Self.iso(deadline),
+            "draw_time": Self.iso(Date()),
+            "status": "active"
+        ])
+        active[sid] = list
+        up["active"] = active
+        d["userPunishments"] = up
+        appendLog(&d, action: "抽取惩罚", sid: sid, name: name, change: 0, current: score,
+                  reason: "抽到: \(pun["name"] as? String ?? "")")
+        message = "🎯 抽到【\(rarity)】\(pun["name"] as? String ?? "")\n成功 +\(Self.fmt1(succ)) / 失败 \(Self.fmt1(fail)) 金币\n时限 \(limit)，任务时长 \(duration)"
+        await save(d)
+    }
+
+    func completePunishment(sid: String, punId: String, witnessSid: String, success: Bool) async {
+        guard !sid.isEmpty, !punId.isEmpty, !witnessSid.isEmpty else { message = "学号 / 惩罚 ID / 见证人都要填"; return }
+        var d = data
+        guard let up = d["userPunishments"] as? [String: Any],
+              let active = up["active"] as? [String: Any],
+              var list = active[sid] as? [[String: Any]] else { message = "没有进行中的惩罚"; return }
+        guard let idx = list.firstIndex(where: { ($0["id"] as? String) == punId }) else {
+            message = "找不到这条惩罚"; return
+        }
+        var pun = list[idx]
+        let finalGold = success
+            ? ((pun["success_gold"] as? NSNumber)?.doubleValue ?? 0)
+            : ((pun["fail_gold"] as? NSNumber)?.doubleValue ?? 0)
+
+        var golds = d["gold"] as? [String: Any] ?? [:]
+        var entry = golds[sid] as? [String: Any] ?? ["amount": 0.0]
+        entry["amount"] = ((entry["amount"] as? NSNumber)?.doubleValue ?? 0) + finalGold
+        golds[sid] = entry
+        d["gold"] = golds
+
+        let scores = d["scores"] as? [String: Any] ?? [:]
+        let witnessName = scores[witnessSid] != nil ? Self.scoreValue(scores[witnessSid]!).0 : "未知"
+        pun["status"] = "completed"
+        pun["completion_time"] = Self.iso(Date())
+        pun["result"] = success ? "成功完成" : "未能完成"
+        pun["final_gold"] = finalGold
+        pun["witness"] = witnessName
+        pun["witness_id"] = witnessSid
+
+        var completed = up["completed"] as? [String: Any] ?? [:]
+        var done = completed[sid] as? [[String: Any]] ?? []
+        done.append(pun)
+        completed[sid] = done
+        list.remove(at: idx)
+        var newActive = up["active"] as? [String: Any] ?? [:]
+        newActive[sid] = list
+        var newUp = up
+        newUp["active"] = newActive
+        newUp["completed"] = completed
+        d["userPunishments"] = newUp
+
+        let curScore = scores[sid] != nil ? Self.scoreValue(scores[sid]!).1 : 0
+        appendLog(&d, action: "完成惩罚", sid: sid, name: Self.scoreValue(scores[sid] ?? "").0,
+                  change: finalGold, current: curScore,
+                  reason: "惩罚: \(pun["name"] as? String ?? ""), 结果: \(success ? "success" : "fail"), 金币: \(finalGold)")
+        message = "✓ 惩罚完成，获得 \(Self.fmt1(finalGold)) 金币"
+        await save(d)
+    }
+
+    // MARK: 金币兑换
+
+    func exchange(sid: String, amount: Double, scoreToGold: Bool) async {
+        guard !sid.isEmpty else { message = "先填学号"; return }
+        guard amount > 0 else { message = "请输入有效数量"; return }
+        var d = data
+        guard let scores = d["scores"] as? [String: Any], let row = scores[sid] else {
+            message = "没有学号 \(sid)"; return
+        }
+        let (name, curScore) = Self.scoreValue(row)
+        var golds = d["gold"] as? [String: Any] ?? [:]
+        var entry = golds[sid] as? [String: Any] ?? ["amount": 0.0]
+        let curGold = (entry["amount"] as? NSNumber)?.doubleValue ?? 0
+        var rate = d["exchangeRate"] as? [String: Any] ?? [:]
+        var s2g = (rate["score_to_gold"] as? NSNumber)?.doubleValue ?? 0.1
+        var g2s = (rate["gold_to_score"] as? NSNumber)?.doubleValue ?? 1.0
+        if s2g <= 0 { s2g = 0.1 }
+        if g2s <= 0 { g2s = 1.0 }
+
+        var gainText = ""
+        if scoreToGold {
+            guard amount <= curScore else { message = "学分不足（当前 \(Self.fmt1(curScore))）"; return }
+            let gold = amount * s2g
+            golds[sid] = ["amount": curGold + gold, "last_updated": Self.nowText()]
+            d["gold"] = golds
+            Self.setScore(&d, sid: sid, value: curScore - amount)
+            appendLog(&d, action: "分数调整", sid: sid, name: name, change: -amount,
+                      current: curScore - amount, reason: "兑换金币 \(Self.fmt2(gold))")
+            gainText = "获得 \(Self.fmt2(gold)) 金币"
+        } else {
+            guard amount <= curGold else { message = "金币不足（当前 \(Self.fmt1(curGold))）"; return }
+            let score = amount * g2s
+            golds[sid] = ["amount": curGold - amount, "last_updated": Self.nowText()]
+            d["gold"] = golds
+            Self.setScore(&d, sid: sid, value: curScore + score)
+            appendLog(&d, action: "分数调整", sid: sid, name: name, change: score,
+                      current: curScore + score, reason: "用 \(Self.fmt1(amount)) 金币兑换")
+            gainText = "获得 \(Self.fmt2(score)) 学分"
+        }
+        s2g *= 0.95 + Double.random(in: 0...0.1)
+        g2s *= 0.95 + Double.random(in: 0...0.1)
+        rate["score_to_gold"] = s2g
+        rate["gold_to_score"] = g2s
+        rate["last_updated"] = Self.nowText()
+        d["exchangeRate"] = rate
+        message = "✓ 兑换成功，\(gainText)"
+        await save(d)
+    }
+
+    // MARK: 账号
+
+    func changeDisplayName(username: String, newName: String) async {
+        let u = username.trimmingCharacters(in: .whitespaces)
+        guard !u.isEmpty else { message = "先填用户名"; return }
+        guard !newName.trimmingCharacters(in: .whitespaces).isEmpty else { message = "显示名称不能为空"; return }
+        var d = data
+        guard var users = d["users"] as? [String: Any], var user = users[u] as? [String: Any] else {
+            message = "找不到用户 \(u)"; return
+        }
+        user["display_name"] = newName.trimmingCharacters(in: .whitespaces)
+        users[u] = user
+        d["users"] = users
+        message = "✓ 显示名称已改为「\(newName)」"
+        await save(d)
+    }
+
+    func changePassword(username: String, oldPass: String, newPass: String, confirm: String) async {
+        let u = username.trimmingCharacters(in: .whitespaces)
+        guard !u.isEmpty else { message = "先填用户名"; return }
+        guard newPass == confirm else { message = "两次输入的新密码不一致"; return }
+        guard newPass.count >= 4 else { message = "新密码长度不能少于 4 位"; return }
+        var d = data
+        guard var users = d["users"] as? [String: Any], var user = users[u] as? [String: Any] else {
+            message = "找不到用户 \(u)"; return
+        }
+        let stored = user["password"] as? String ?? ""
+        let ok: Bool
+        if stored.hasPrefix("hashed:") {
+            ok = String(stored.dropFirst(7)) == ApiClient.sha256Hex(oldPass)
+        } else {
+            ok = stored == oldPass
+        }
+        guard ok else { message = "当前密码错误"; return }
+        user["password"] = "hashed:" + ApiClient.sha256Hex(newPass)
+        users[u] = user
+        d["users"] = users
+        message = "✓ 密码已修改"
+        await save(d)
+    }
+
+    // MARK: 备份导入
+
+    func importBackup(_ text: String) async {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { message = "先粘贴备份 JSON"; return }
+        guard let raw = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+            message = "JSON 格式不对"; return
+        }
+        var incoming = raw
+        if raw["scores"] == nil, let inner = raw["data"] as? [String: Any] { incoming = inner }
+        var d = data
+        let merged = Self.merge(&d, incoming)
+        message = "✓ 已导入 \(merged) 个数据键（日志合并后最多 2000 条）"
+        await save(d)
+    }
+
+    private static func merge(_ target: inout [String: Any], _ incoming: [String: Any]) -> Int {
+        var n = 0
+        for (k, v) in incoming {
+            if k == "METADATA" { continue }
+            if k == "logs", let arr = v as? [[String: Any]] {
+                let old = target["logs"] as? [[String: Any]] ?? []
+                let all = (arr + old).sorted {
+                    ($0["timestamp"] as? String ?? "") > ($1["timestamp"] as? String ?? "")
+                }
+                target["logs"] = Array(all.prefix(2000))
+            } else if let obj = v as? [String: Any], let old = target[k] as? [String: Any] {
+                var mergedObj = old
+                for (k2, v2) in obj { mergedObj[k2] = v2 }
+                target[k] = mergedObj
+            } else {
+                target[k] = v
+            }
+            n += 1
+        }
+        return n
+    }
+
+    // MARK: 工具
+
+    static func scoreValue(_ row: Any) -> (String, Double) {
+        if let arr = row as? [Any], arr.count > 1 {
+            return (arr[0] as? String ?? "未知", (arr[1] as? NSNumber)?.doubleValue ?? 0)
+        }
+        if let o = row as? [String: Any] {
+            return (o["name"] as? String ?? "未知", (o["score"] as? NSNumber)?.doubleValue ?? 0)
+        }
+        return ("未知", 0)
+    }
+
+    static func setScore(_ d: inout [String: Any], sid: String, value: Double) {
+        guard var scores = d["scores"] as? [String: Any], let row = scores[sid] else { return }
+        if var arr = row as? [Any], arr.count > 1 {
+            arr[1] = value
+            scores[sid] = arr
+        } else if var o = row as? [String: Any] {
+            o["score"] = value
+            scores[sid] = o
+        }
+        d["scores"] = scores
+    }
+
+    static func iso(_ date: Date) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.string(from: date)
+    }
+
+    static func nowText() -> String {
+        let f = DateFormatter(); f.dateFormat = "yy.MM.dd HH:mm:ss.SSS"
+        return f.string(from: Date())
+    }
+
+    static func fmt1(_ v: Double) -> String { String(format: "%.1f", v) }
+    static func fmt2(_ v: Double) -> String { String(format: "%.2f", v) }
 
     func journal(sid: Int) async -> String {
         let a = ApiClient()
@@ -437,16 +713,18 @@ struct MoreView: View {
 
     private let entries: [(String, String)] = [
         ("scores", "📊 分数榜 / 加减分"),
-        ("gold", "💰 金币 / 🎰 抽奖"),
+        ("rank", "🏆 排名 / 分组榜 / 分数分布"),
+        ("gold", "💰 金币 / 兑换 / 🎰 抽奖"),
+        ("punishment", "🎯 惩罚管理"),
         ("journal", "📖 学生历程"),
         ("logs", "📋 操作日志"),
         ("groups", "👥 分组"),
-        ("init", "📚 作业初始化 / 种类"),
+        ("init", "📚 作业初始化 / 科目种类"),
         ("positions", "👔 职位 / 工资"),
         ("exam", "📝 考试分数"),
         ("report", "📋 每日汇报"),
-        ("backup", "💾 数据备份"),
-        ("account", "🔑 账号 / 连接"),
+        ("backup", "💾 数据备份 / 导入"),
+        ("account", "🔑 账号（改名 / 改密）"),
         ("autoEvents", "⚡ 自动事件"),
     ]
 
@@ -471,7 +749,9 @@ struct MoreView: View {
     private func destination(_ key: String) -> some View {
         switch key {
         case "scores": ScorePage(store: store)
+        case "rank": RankPage(store: store)
         case "gold": GoldPage(store: store)
+        case "punishment": PunishmentPage(store: store)
         case "journal": JournalPage(store: store, roster: model.roster?.sorted ?? [])
         case "logs": LogsPage(store: store)
         case "groups": GroupsPage(store: store)
@@ -479,7 +759,7 @@ struct MoreView: View {
         case "exam": ExamPage(store: store)
         case "report": ReportPage(store: store)
         case "backup": BackupPage(store: store)
-        case "account": AccountPage(model: model)
+        case "account": AccountPage(model: model, store: store)
         case "autoEvents": AutoEventsPage(store: store)
         default: InitPage(store: store)
         }
@@ -541,6 +821,7 @@ struct GoldPage: View {
     @ObservedObject var store: MoreStore
     @State private var sid = ""
     @State private var delta = "+50"
+    @State private var amount = "10"
 
     var body: some View {
         List {
@@ -550,6 +831,22 @@ struct GoldPage: View {
                         Text(row.name); Spacer()
                         Text(String(format: "%.0f", row.gold)).bold()
                     }
+                }
+            }
+            Section("金币兑换") {
+                let rate = store.data["exchangeRate"] as? [String: Any] ?? [:]
+                let s2g = (rate["score_to_gold"] as? NSNumber)?.doubleValue ?? 0.1
+                let g2s = (rate["gold_to_score"] as? NSNumber)?.doubleValue ?? 1.0
+                Text("1 学分 = \(String(format: "%.2f", s2g)) 金币 · 1 金币 = \(String(format: "%.2f", g2s)) 学分")
+                    .font(.caption)
+                Text("最后更新: \(rate["last_updated"] as? String ?? "未知")").font(.caption2)
+                TextField("学号", text: $sid)
+                TextField("数量", text: $amount)
+                Button("学分 → 金币") {
+                    Task { await store.exchange(sid: sid, amount: Double(amount) ?? 0, scoreToGold: true) }
+                }
+                Button("金币 → 学分") {
+                    Task { await store.exchange(sid: sid, amount: Double(amount) ?? 0, scoreToGold: false) }
                 }
             }
             Section("改金币") {
@@ -564,9 +861,221 @@ struct GoldPage: View {
                 Button("单抽") { Task { await store.gacha(sid: sid, times: 1) } }
                 Button("十连") { Task { await store.gacha(sid: sid, times: 10) } }
             }
+            Section("抽奖记录") {
+                let logs = store.data["logs"] as? [[String: Any]] ?? []
+                let picks = logs.filter {
+                    let a = $0["action"] as? String ?? ""
+                    return a == "抽奖消耗" || a == "十连抽消耗"
+                }
+                if picks.isEmpty { Text("（暂无抽奖记录）").font(.caption) }
+                ForEach(Array(picks.prefix(30).enumerated()), id: \.offset) { _, l in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(l["action"] as? String ?? "") · \(l["student_name"] as? String ?? "")").bold()
+                        Text("\(l["timestamp"] as? String ?? "") · \(l["reason"] as? String ?? "")")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("奖励预览") {
+                let rewards = store.data["rewards"] as? [String: Any] ?? [:]
+                if rewards.isEmpty { Text("（暂无奖励数据）").font(.caption) }
+                ForEach(rewards.keys.filter { $0 != "hidden_rewards" }.sorted(), id: \.self) { rarity in
+                    let list = rewards[rarity] as? [[String: Any]] ?? []
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(rarity) 稀有度").bold()
+                        ForEach(Array(list.enumerated()), id: \.offset) { _, r in
+                            Text("\(r["name"] as? String ?? "")（\(r["probability"] as? Int ?? 0)%）")
+                                .font(.caption)
+                            Text(r["description"] as? String ?? "").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                let hidden = rewards["hidden_rewards"] as? [[String: Any]] ?? []
+                if !hidden.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("SP 隐藏奖励").bold()
+                        ForEach(Array(hidden.enumerated()), id: \.offset) { _, r in
+                            Text("\(r["name"] as? String ?? "")（\(r["probability"] as? Int ?? 0)%）")
+                                .font(.caption)
+                        }
+                    }
+                }
+            }
             if let m = store.message { Section { Text(m).font(.caption) } }
         }
-        .navigationTitle("金币 · 抽奖")
+        .navigationTitle("金币 · 兑换 · 抽奖")
+    }
+}
+
+// MARK: - 排名
+
+struct RankGroup: Identifiable {
+    let id = UUID()
+    let name: String
+    let avg: Double
+    let count: Int
+    let members: [(id: String, name: String, score: Double)]
+}
+
+func rankGroups(_ data: [String: Any]) -> [RankGroup] {
+    let groups = data["groups"] as? [String: Any] ?? [:]
+    let scores = data["scores"] as? [String: Any] ?? [:]
+    var out: [RankGroup] = []
+    for (g, v) in groups {
+        guard let members = v as? [Any] else { continue }
+        var list: [(id: String, name: String, score: Double)] = []
+        var sum = 0.0
+        for m in members {
+            let sid = "\(m)"
+            if sid == "0" { continue }
+            guard let row = scores[sid] else { continue }
+            let (n, s) = MoreStore.scoreValue(row)
+            list.append((sid, n, s))
+            sum += s
+        }
+        if !list.isEmpty {
+            out.append(RankGroup(name: g, avg: sum / Double(list.count), count: list.count,
+                                 members: list.sorted { $0.score > $1.score }))
+        }
+    }
+    return out.sorted { $0.avg > $1.avg }
+}
+
+struct RankPage: View {
+    @ObservedObject var store: MoreStore
+
+    private let labels = ["0-60分", "60-80分", "80-100分", "100-120分", "120-140分",
+                          "140-160分", "160-180分", "180-200分", "200分以上"]
+
+    var body: some View {
+        List {
+            let rows = scoreRows(store.data)
+            Section("个人排名 TOP 20") {
+                ForEach(Array(rows.prefix(20).enumerated()), id: \.offset) { i, row in
+                    HStack {
+                        Text("\(i + 1). \(row.name)")
+                        Spacer()
+                        Text(String(format: "%.1f", row.score)).bold()
+                    }
+                }
+            }
+            let groups = rankGroups(store.data)
+            Section("分组排名（按平均分）") {
+                if groups.isEmpty { Text("（还没有分组）").font(.caption) }
+                ForEach(groups) { g in
+                    HStack {
+                        Text(g.name)
+                        Spacer()
+                        Text("\(g.count) 人").font(.caption).foregroundStyle(.secondary)
+                        Text(String(format: "均分 %.1f", g.avg)).bold()
+                    }
+                }
+            }
+            Section("组内排名") {
+                ForEach(groups) { g in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("「\(g.name)」").bold()
+                        ForEach(g.members.indices, id: \.self) { i in
+                            let m = g.members[i]
+                            Text("\(i + 1). \(m.name)（\(m.id)） \(String(format: "%.1f", m.score))")
+                                .font(.caption)
+                        }
+                    }
+                }
+            }
+            Section("分数分布（共 \(rows.count) 人）") {
+                let values = rows.map { $0.score }
+                let ranges: [(Double, Double)] = [(0, 60), (60, 80), (80, 100), (100, 120), (120, 140),
+                                                  (140, 160), (160, 180), (180, 200), (200, Double.greatestFiniteMagnitude)]
+                let counts = ranges.map { r in values.filter { $0 >= r.0 && $0 < r.1 }.count }
+                let maxCount = max(counts.max() ?? 0, 1)
+                ForEach(counts.indices, id: \.self) { i in
+                    Text("\(labels[i])  \(counts[i]) 人  " + String(repeating: "█", count: counts[i] * 20 / maxCount))
+                        .font(.caption)
+                }
+                Text(String(format: "平均分 %.2f", values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)))
+                    .font(.caption)
+            }
+            if let m = store.message { Section { Text(m).font(.caption) } }
+        }
+        .navigationTitle("排名")
+    }
+}
+
+// MARK: - 惩罚管理
+
+struct PunishmentPage: View {
+    @ObservedObject var store: MoreStore
+    @State private var sid = ""
+    @State private var punId = ""
+    @State private var witness = ""
+    @State private var success = true
+
+    var body: some View {
+        List {
+            let rows = scoreRows(store.data)
+            let score = rows.first { $0.id == sid }?.score ?? 0
+            let up = store.data["userPunishments"] as? [String: Any] ?? [:]
+            let active = (up["active"] as? [String: Any])?[sid] as? [[String: Any]] ?? []
+            let done = (up["completed"] as? [String: Any])?[sid] as? [[String: Any]] ?? []
+            let poolRoot = (store.data["punishments"] as? [String: Any])?["punishments"] as? [String: Any] ?? [:]
+
+            Section("学号与分数") {
+                TextField("学号", text: $sid)
+                Text("当前分数 \(String(format: "%.1f", score)) · 低于 100 才能抽").font(.caption)
+                Button("🎲 抽取惩罚") { Task { await store.drawPunishment(sid: sid) } }
+            }
+            Section("📋 进行中的惩罚") {
+                if active.isEmpty { Text("（暂无）").font(.caption) }
+                ForEach(active.indices, id: \.self) { i in
+                    let p = active[i]
+                    Button {
+                        punId = p["id"] as? String ?? ""
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(p["name"] as? String ?? "") · \(p["rarity"] as? String ?? "")").bold()
+                            Text(p["description"] as? String ?? "").font(.caption)
+                            Text("截止 \(p["deadline"] as? String ?? "") · 成功 +\(Int((p["success_gold"] as? NSNumber)?.doubleValue ?? 0)) / 失败 \(Int((p["fail_gold"] as? NSNumber)?.doubleValue ?? 0))")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Section("✅ 完成惩罚") {
+                TextField("惩罚 ID（点上面一条自动填）", text: $punId)
+                TextField("见证人学号", text: $witness)
+                Toggle("成功完成（关=未能完成）", isOn: $success)
+                Button("确认完成") {
+                    Task { await store.completePunishment(sid: sid, punId: punId, witnessSid: witness, success: success) }
+                }
+            }
+            Section("🏁 已完成") {
+                if done.isEmpty { Text("（暂无）").font(.caption) }
+                ForEach(done.indices, id: \.self) { i in
+                    let p = done[i]
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(p["name"] as? String ?? "").bold()
+                        Text("\(p["result"] as? String ?? "") · \(Int((p["final_gold"] as? NSNumber)?.doubleValue ?? 0)) 金币 · 见证 \(p["witness"] as? String ?? "")")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("📚 惩罚池") {
+                if poolRoot.isEmpty { Text("（班级数据里没有 punishments）").font(.caption) }
+                ForEach(poolRoot.keys.sorted(), id: \.self) { rarity in
+                    let list = poolRoot[rarity] as? [[String: Any]] ?? []
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(rarity) 稀有度").bold()
+                        ForEach(Array(list.enumerated()), id: \.offset) { _, p in
+                            Text("\(p["name"] as? String ?? "")（概率 \(p["probability"] as? Int ?? 0)%）").font(.caption)
+                            Text(p["description"] as? String ?? "").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if let m = store.message { Section { Text(m).font(.caption) } }
+        }
+        .navigationTitle("惩罚管理")
     }
 }
 
@@ -691,21 +1200,52 @@ struct GroupsPage: View {
 struct InitPage: View {
     @ObservedObject var store: MoreStore
     @State private var count = "51"
-    @State private var subjects = "语文,数学"
+    @State private var subjects: [String] = ["语文", "数学"]
+    @State private var typeText: [String: String] = [:]
+    @State private var newSubject = ""
 
     var body: some View {
         List {
             Section("⚠ 会重建作业数据，已有记录清空") {
                 TextField("学生数", text: $count)
-                TextField("科目，逗号分隔", text: $subjects)
+                ForEach(subjects, id: \.self) { s in
+                    HStack {
+                        Text(s).bold()
+                        Spacer()
+                        Button("删除") {
+                            subjects.removeAll { $0 == s }
+                            typeText.removeValue(forKey: s)
+                        }
+                        .foregroundStyle(.red)
+                    }
+                    TextField("\(s) 的作业种类，逗号分隔（留空=整科）",
+                              text: Binding(get: { typeText[s] ?? "" },
+                                            set: { typeText[s] = $0 }))
+                }
+                HStack {
+                    TextField("新增科目名", text: $newSubject)
+                    Button("➕ 添加") {
+                        let n = newSubject.trimmingCharacters(in: .whitespaces)
+                        if !n.isEmpty && !subjects.contains(n) {
+                            subjects.append(n); typeText[n] = ""; newSubject = ""
+                        }
+                    }
+                }
                 Button("执行初始化") {
+                    var types: [Int: [String]] = [:]
+                    for (i, s) in subjects.enumerated() {
+                        let list = (typeText[s] ?? "")
+                            .split(whereSeparator: { ",，、|".contains($0) })
+                            .map { $0.trimmingCharacters(in: .whitespaces) }
+                            .filter { !$0.isEmpty }
+                        if !list.isEmpty { types[i] = list }
+                    }
                     Task {
-                        await store.initHomework(students: Int(count) ?? 0,
-                                                 subjects: subjects.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+                        await store.initHomework(students: Int(count) ?? 0, subjects: subjects, types: types)
                     }
                 }
             }
-            Section("已配置的作业种类") {
+            Section("服务器上已配置的作业种类") {
                 let types = store.meta["types"] as? [String: Any] ?? [:]
                 let names = store.meta["subjectNames"] as? [String: Any] ?? [:]
                 if types.isEmpty { Text("（没配种类：按整科已交计）").font(.caption) }
@@ -713,7 +1253,7 @@ struct InitPage: View {
                     let list = types[k] as? [Any] ?? []
                     VStack(alignment: .leading) {
                         Text(names[k] as? String ?? "科目\(k)").bold()
-                        Text((0..<list.count).map { "\($0)=\(list[$0])" }.joined(separator: " "))
+                        Text((0..<list.count).map { "\(list[$0])" }.joined(separator: "、"))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -882,6 +1422,7 @@ struct ReportPage: View {
 struct BackupPage: View {
     @ObservedObject var store: MoreStore
     @State private var done = false
+    @State private var importText = ""
 
     var body: some View {
         List {
@@ -900,6 +1441,18 @@ struct BackupPage: View {
                 .disabled(json.isEmpty)
             }
             Section { Text(json.prefix(800) + (json.count > 800 ? "…" : "")).font(.caption2) }
+            Section("导入备份") {
+                Text("粘贴网页导出得到的 JSON；兼容 {data:{...}} 外包裹，会与当前数据合并后整包保存。")
+                    .font(.caption)
+                TextField("粘贴备份 JSON", text: $importText, axis: .vertical)
+                    .font(.caption)
+                    .lineLimit(4...10)
+                Button("导入并保存") {
+                    Task { await store.importBackup(importText) }
+                }
+                Button("清空") { importText = "" }
+            }
+            if let m = store.message { Section { Text(m).font(.caption) } }
         }
         .navigationTitle("数据备份")
     }
@@ -907,15 +1460,49 @@ struct BackupPage: View {
 
 struct AccountPage: View {
     let model: AppModel
+    @ObservedObject var store: MoreStore
+    @State private var username = ""
+    @State private var displayName = ""
+    @State private var oldPass = ""
+    @State private var newPass = ""
+    @State private var confirm = ""
 
     var body: some View {
         List {
             row("服务器", model.server)
             row("班级", model.classId)
             row("密码", model.password.isEmpty ? "未设置" : "已设置")
-            Section {
-                Text("账号权限（root/admin/user）由网页端角色决定，原生端只按班级密码鉴权。").font(.caption)
+            Section("账号（来自班级数据的 users）") {
+                let users = store.data["users"] as? [String: Any] ?? [:]
+                if users.isEmpty { Text("（班级数据里没有 users）").font(.caption) }
+                ForEach(users.keys.sorted(), id: \.self) { k in
+                    let u = users[k] as? [String: Any] ?? [:]
+                    HStack {
+                        Text("\(u["avatar"] as? String ?? "👤") \(u["display_name"] as? String ?? k)")
+                        Spacer()
+                        Text("\(k) · \(u["role"] as? String ?? "user")").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
             }
+            Section("修改显示名称") {
+                TextField("用户名", text: $username)
+                TextField("新显示名称", text: $displayName)
+                Button("保存显示名称") {
+                    Task { await store.changeDisplayName(username: username, newName: displayName) }
+                }
+            }
+            Section("修改密码（至少 4 位）") {
+                TextField("当前密码", text: $oldPass)
+                TextField("新密码", text: $newPass)
+                TextField("确认新密码", text: $confirm)
+                Button("保存新密码") {
+                    Task { await store.changePassword(username: username, oldPass: oldPass, newPass: newPass, confirm: confirm) }
+                }
+            }
+            Section {
+                Text("用户名与班级数据 users 的键一致；密码以 hashed:<sha256> 存储，兼容旧的明文密码。").font(.caption)
+            }
+            if let m = store.message { Section { Text(m).font(.caption) } }
         }
         .navigationTitle("账号")
     }

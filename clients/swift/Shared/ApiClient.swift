@@ -42,9 +42,11 @@ actor ApiClient {
         self.server = s; self.classId = classId.trimmingCharacters(in: .whitespaces); self.password = password
     }
 
-    private func hash(_ s: String) -> String {
+    static func sha256Hex(_ s: String) -> String {
         SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
     }
+
+    private func hash(_ s: String) -> String { Self.sha256Hex(s) }
 
     private func call(_ path: String, method: String = "GET", body: [String: Any]? = nil, auth: Bool = true) async throws -> Data {
         var req = URLRequest(url: URL(string: server + path)!)
@@ -107,11 +109,16 @@ actor ApiClient {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
     }
 
-    func initHomework(students: Int, subjects: [String]) async throws {
+    func initHomework(students: Int, subjects: [String], types: [Int: [String]] = [:]) async throws {
         var names: [String: String] = [:]
         for (i, s) in subjects.enumerated() { names[String(i)] = s }
-        _ = try await call("/api/class/\(classId)/homework/init", method: "POST",
-                           body: ["student_count": students, "subject_count": subjects.count, "subject_names": names])
+        var body: [String: Any] = ["student_count": students, "subject_count": subjects.count, "subject_names": names]
+        if !types.isEmpty {
+            var t: [String: [String]] = [:]
+            for (i, list) in types where !list.isEmpty { t[String(i)] = list }
+            body["types"] = t
+        }
+        _ = try await call("/api/class/\(classId)/homework/init", method: "POST", body: body)
     }
 
     func journal(studentId: Int) async throws -> String {

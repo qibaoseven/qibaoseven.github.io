@@ -23,7 +23,7 @@ import random
 import sys
 import urllib.error
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # ---------------- 配置 ----------------
@@ -353,12 +353,28 @@ def cmd_init(args):
     subjects = [s.strip() for s in args.subjects.split(",") if s.strip()]
     if not subjects:
         raise SystemExit("--subjects 至少要有一个科目")
-    api.call(f"/api/class/{api.class_id}/homework/init", "POST", {
+    types = {}
+    if args.types:
+        for spec in args.types.split(";"):
+            if "=" not in spec:
+                continue
+            subj, vals = spec.split("=", 1)
+            subj = subj.strip()
+            if subj not in subjects:
+                raise SystemExit(f"--types 里的科目不存在：{subj}")
+            items = [v.strip() for v in vals.replace("，", ",").replace("、", ",").split(",") if v.strip()]
+            if items:
+                types[str(subjects.index(subj))] = items
+    body = {
         "student_count": args.students,
         "subject_count": len(subjects),
         "subject_names": {str(i): s for i, s in enumerate(subjects)},
-    })
-    print(f"✓ 初始化 {args.students} 人 × {len(subjects)} 科")
+    }
+    if types:
+        body["types"] = types
+    api.call(f"/api/class/{api.class_id}/homework/init", "POST", body)
+    print(f"✓ 初始化 {args.students} 人 × {len(subjects)} 科" +
+          (f"（{len(types)} 科配了种类）" if types else ""))
 
 
 def cmd_uids(args):
@@ -482,6 +498,149 @@ def cmd_backup(args):
     print(f"✓ 已导出 {path}（{path.stat().st_size} 字节）")
 
 
+def cmd_restore(args):
+    """导入整班备份：与当前数据合并后整包保存（兼容 {data:{...}} 外包裹）。"""
+    api = Api(load_config()); need_config(api)
+    path = Path(args.path)
+    if not path.exists():
+        raise SystemExit(f"找不到文件 {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise SystemExit(f"JSON 解析失败：{e}")
+    incoming = raw["data"] if isinstance(raw, dict) and "scores" not in raw and isinstance(raw.get("data"), dict) else raw
+    if not isinstance(incoming, dict):
+        raise SystemExit("备份文件结构不对（顶层应为对象）")
+
+    data = api.data()
+    merged = 0
+    for k, v in incoming.items():
+        if k == "METADATA":
+            continue
+        if k == "logs" and isinstance(v, list):
+            old = data.get("logs") or []
+            all_logs = [x for x in (v + old) if isinstance(x, dict)]
+            all_logs.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+            data["logs"] = all_logs[:2000]
+        elif isinstance(v, dict) and isinstance(data.get(k), dict):
+            data[k].update(v)
+        else:
+            data[k] = v
+        merged += 1
+    api.save(data)
+    print(f"✓ 已导入 {merged} 个数据键（日志已按时间合并，最多 2000 条）")
+
+
+def cmd_punish(args):
+    api = Api(load_config()); need_config(api)
+    data = api.data()
+    scores = data.get("scores", {})
+    sid = str(args.student)
+    if sid not in scores:
+        raise SystemExit(f"没有学号 {sid}")
+    name = name_of(scores, sid)
+
+    if args.complete:
+        up = data.get("userPunishments") or {}
+        active = (up.get("active") or {}).get(sid) or []
+        idx = next((i for i, p in enumerate(active) if str(p.get("id")) == str(args.complete)), -1)
+        if idx < 0:
+            raise SystemExit("找不到这条惩罚")
+        pun = active[idx]
+        raw = pun.get("success_gold") if args.success else pun.get("fail_gold")
+        final = float(raw or 0)
+        set_gold(data, sid, gold_of(data, sid) + final)
+        from datetime import timezone
+        pun.update({
+            "status": "completed",
+            "completion_time": datetime.now(timezone.utc).isoformat(),
+            "result": "成功完成" if args.success else "未能完成",
+            "final_gold": final,
+            "witness": name_of(scores, str(args.witness)) if args.witness else "未知",
+            "witness_id": str(args.witness or ""),
+        })
+        completed = up.setdefault("completed", {}).setdefault(sid, [])
+        completed.append(dict(pun))
+        active.pop(idx)
+        add_log(data, "完成惩罚", sid, name, final, score_of(scores, sid),
+                f"惩罚: {pun.get('name')}, 结果: {'success' if args.success else 'fail'}, 金币: {final}")
+        api.save(data)
+        print(f"✓ 惩罚完成，获得 {final:g} 金币")
+        return
+
+    sc = score_of(scores, sid)
+    if sc >= 100:
+        raise SystemExit(f"分数需低于 100 才能抽取（当前 {sc:g}）")
+    pool = []
+    cfg = (data.get("punishments") or {}).get("punishments") or {}
+    for rarity, items in cfg.items():
+        if not isinstance(items, list):
+            continue
+        for p in items:
+            if isinstance(p, dict):
+                weight = max(1, int(p.get("probability") or 1))
+                pool.extend([(rarity, p)] * weight)
+    if not pool:
+        raise SystemExit("班级数据里没有可用惩罚")
+
+    rarity, pun = random.choice(pool)
+    t = pun.get("time") or ["", ""]
+    limit = t[0] if len(t) > 0 else ""
+    duration = t[1] if len(t) > 1 else ""
+    if isinstance(limit, str) and limit.endswith("d") and limit[:-1].isdigit():
+        deadline = datetime.now() + timedelta(days=int(limit[:-1]))
+    else:
+        deadline = datetime.now() + timedelta(hours=1)
+    s = pun.get("score") or [0, 0]
+    succ = float(s[0] if len(s) > 0 else 0) * 10
+    fail = float(s[1] if len(s) > 1 else 0) * 10
+
+    up = data.setdefault("userPunishments", {"active": {}, "completed": {}})
+    active = up.setdefault("active", {}).setdefault(sid, [])
+    active.append({
+        "id": str(int(datetime.now().timestamp() * 1000)),
+        "name": pun.get("name", ""), "description": pun.get("description", ""),
+        "rarity": rarity, "time_limit": limit, "task_duration": duration,
+        "success_gold": succ, "fail_gold": fail,
+        "deadline": deadline.isoformat(), "draw_time": datetime.now().isoformat(),
+        "status": "active",
+    })
+    add_log(data, "抽取惩罚", sid, name, 0, sc, f"抽到: {pun.get('name')}")
+    api.save(data)
+    print(f"🎯 抽到【{rarity}】{pun.get('name')}  成功 +{succ:g} / 失败 {fail:g} 金币  时限 {limit}")
+
+
+def cmd_account_name(args):
+    api = Api(load_config()); need_config(api)
+    data = api.data()
+    users = data.get("users") or {}
+    if args.user not in users:
+        raise SystemExit(f"找不到用户 {args.user}")
+    users[args.user]["display_name"] = args.name
+    api.save(data)
+    print(f"✓ {args.user} 的显示名称已改为「{args.name}」")
+
+
+def cmd_account_pass(args):
+    api = Api(load_config()); need_config(api)
+    if args.new != args.confirm:
+        raise SystemExit("两次输入的新密码不一致")
+    if len(args.new) < 4:
+        raise SystemExit("新密码至少 4 位")
+    data = api.data()
+    users = data.get("users") or {}
+    if args.user not in users:
+        raise SystemExit(f"找不到用户 {args.user}")
+    stored = str(users[args.user].get("password") or "")
+    old_hash = hashlib.sha256(args.old.encode()).hexdigest()
+    ok = stored[7:] == old_hash if stored.startswith("hashed:") else stored == args.old
+    if not ok:
+        raise SystemExit("当前密码错误")
+    users[args.user]["password"] = "hashed:" + hashlib.sha256(args.new.encode()).hexdigest()
+    api.save(data)
+    print("✓ 密码已修改（sha256 存储）")
+
+
 def cmd_account(args):
     api = Api(load_config())
     print(f"服务器: {api.server}\n班级: {api.class_id or '（未设置）'}\n"
@@ -521,6 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("exam", cmd_exam, "考试记录"),
         ("report", cmd_report, "每日汇报状态"),
         ("backup", cmd_backup, "导出整班 JSON"),
+        ("restore", cmd_restore, "导入整班 JSON 备份（合并保存）"),
         ("account", cmd_account, "显示连接信息"),
     ]:
         s = sub.add_parser(name, help=h)
@@ -536,6 +696,8 @@ def build_parser() -> argparse.ArgumentParser:
             s.add_argument("student", nargs="?", default="")
         if name == "backup":
             s.add_argument("path", nargs="?", default="")
+        if name == "restore":
+            s.add_argument("path", help="备份 JSON 路径")
 
     s = sub.add_parser("score", help="加减分")
     s.add_argument("student"); s.add_argument("delta", type=float)
@@ -561,7 +723,27 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("init", help="作业系统初始化")
     s.add_argument("--students", type=int, required=True)
     s.add_argument("--subjects", required=True)
+    s.add_argument("--types", default="", help="可选：语文=单元卷,练习册;数学=口算")
     s.set_defaults(func=cmd_init)
+
+    s = sub.add_parser("punish", help="抽取 / 完成惩罚")
+    s.add_argument("--student", required=True, help="学号")
+    s.add_argument("--complete", default="", help="要完成的惩罚 ID（留空=抽取）")
+    s.add_argument("--witness", default="", help="见证人学号")
+    s.add_argument("--fail", dest="success", action="store_false", help="标记为未完成")
+    s.set_defaults(func=cmd_punish, success=True)
+
+    s = sub.add_parser("account-name", help="改账号显示名称")
+    s.add_argument("--user", required=True, help="用户名（users 的键）")
+    s.add_argument("--name", required=True)
+    s.set_defaults(func=cmd_account_name)
+
+    s = sub.add_parser("account-pass", help="改账号密码")
+    s.add_argument("--user", required=True)
+    s.add_argument("--old", required=True)
+    s.add_argument("--new", required=True)
+    s.add_argument("--confirm", required=True)
+    s.set_defaults(func=cmd_account_pass)
 
     s = sub.add_parser("uid", help="绑定卡号")
     s.add_argument("uid"); s.add_argument("student", type=int)

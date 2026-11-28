@@ -234,13 +234,22 @@ object Api {
         }
     }
 
-    fun initHomework(studentCount: Int, subjectNames: List<String>): Result<JSONObject> {
+    fun initHomework(studentCount: Int, subjectNames: List<String>,
+                     types: Map<Int, List<String>> = emptyMap()): Result<JSONObject> {
         val names = JSONObject()
         subjectNames.forEachIndexed { i, n -> names.put(i.toString(), n) }
+        val typesObj = JSONObject()
+        types.forEach { (i, list) ->
+            if (list.isNotEmpty()) {
+                val arr = JSONArray(); list.forEach { arr.put(it) }
+                typesObj.put(i.toString(), arr)
+            }
+        }
         val body = JSONObject()
             .put("student_count", studentCount)
             .put("subject_count", subjectNames.size)
             .put("subject_names", names)
+            .put("types", typesObj)
         return when (val r = open("/api/class/$classId/homework/init", "POST", body.toString())) {
             is Result.Err -> r
             is Result.Ok -> {

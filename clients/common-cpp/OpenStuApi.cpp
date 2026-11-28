@@ -106,14 +106,17 @@ void OpenStuApi::fetchMeta() {
     });
 }
 
-void OpenStuApi::initHomework(int studentCount, const QStringList& subjects) {
+void OpenStuApi::initHomework(int studentCount, const QStringList& subjects,
+                              const QJsonObject& types, const QString& startDate) {
     QJsonObject names;
     for (int i = 0; i < subjects.size(); ++i) names[QString::number(i)] = subjects.at(i);
-    const QJsonObject body{
+    QJsonObject body{
         {"student_count", studentCount},
         {"subject_count", subjects.size()},
-        {"subject_names", names}
+        {"subject_names", names},
+        {"types", types}
     };
+    if (!startDate.isEmpty()) body["start_date"] = startDate;
     QNetworkReply* reply = m_net->post(makeRequest("/api/class/" + m_classId + "/homework/init", true),
                                        QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {

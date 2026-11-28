@@ -33,6 +33,21 @@ export struct MoreSheet {
   @State uidHex: string = '';
   @State uidLines: string[] = [];
   @State logFilter: string = '';
+  @State raw: string = '';
+  @State goldLines: string[] = [];
+  @State rankLines: string[] = [];
+  @State poolLines: string[] = [];
+  @State exAmount: string = '10';
+  @State punId: string = '';
+  @State witnessSid: string = '';
+  @State punSuccess: boolean = true;
+  @State typesText: string = '';
+  @State importText: string = '';
+  @State username: string = '';
+  @State newName: string = '';
+  @State oldPass: string = '';
+  @State newPass: string = '';
+  @State confirmPass: string = '';
 
   aboutToAppear(): void {
     this.reload();
@@ -42,8 +57,12 @@ export struct MoreSheet {
     this.busy = true;
     try {
       const json = await ClassApi.load();
+      this.raw = json;
       this.rows = ClassApi.rowsOf(json);
       this.logs = ClassApi.logsText(json, 40);
+      this.goldLines = ClassApi.goldLines(json);
+      this.rankLines = ClassApi.rankLines(json);
+      this.poolLines = ClassApi.punishmentPoolLines(json);
       const meta = await ClassApi.meta();
       const o = JSON.parse(meta) as Record<string, Object>;
       const types = o['types'] as Record<string, Object>;
@@ -156,12 +175,94 @@ export struct MoreSheet {
     const n = parseInt(this.initCount);
     const subs = this.initSubjects.split(',').map((s) => s.trim()).filter((s) => s.length > 0);
     if (isNaN(n) || n <= 0 || subs.length === 0) { this.msg = '学生数/科目不对'; return; }
+    const types: Record<string, Object> = {};
+    this.typesText.split('\n').forEach((line: string) => {
+      const t = line.trim();
+      if (t.length === 0) return;
+      const eq = t.indexOf('=');
+      if (eq < 0) return;
+      const key = t.substring(0, eq).trim();
+      const vals = t.substring(eq + 1).split('，').join(',').split('、').join(',')
+        .split(',').map((s: string) => s.trim()).filter((s: string) => s.length > 0);
+      const idx = subs.indexOf(key);
+      if (idx >= 0 && vals.length > 0) types[idx.toString()] = vals;
+    });
     this.busy = true;
     try {
-      this.msg = await ClassApi.initHomework(n, subs);
+      this.msg = await ClassApi.initHomework(n, subs, types);
       await this.reload();
     } catch (e) {
       this.msg = '失败：' + (e as Error).message;
+    }
+    this.busy = false;
+  }
+
+  async doDrawPun(): Promise<void> {
+    if (this.sid.length === 0) { this.msg = '先填学号'; return; }
+    this.busy = true;
+    try {
+      this.msg = await ClassApi.drawPunishment(this.sid);
+      await this.reload();
+    } catch (e) {
+      this.msg = '抽取失败：' + (e as Error).message;
+    }
+    this.busy = false;
+  }
+
+  async doCompletePun(): Promise<void> {
+    this.busy = true;
+    try {
+      this.msg = await ClassApi.completePunishment(this.sid, this.punId.trim(), this.witnessSid.trim(), this.punSuccess);
+      await this.reload();
+    } catch (e) {
+      this.msg = '完成失败：' + (e as Error).message;
+    }
+    this.busy = false;
+  }
+
+  async doExchange(toGold: boolean): Promise<void> {
+    const v = parseFloat(this.exAmount);
+    if (isNaN(v) || v <= 0) { this.msg = '数量要填正数'; return; }
+    this.busy = true;
+    try {
+      this.msg = await ClassApi.exchange(this.sid, v, toGold);
+      await this.reload();
+    } catch (e) {
+      this.msg = '兑换失败：' + (e as Error).message;
+    }
+    this.busy = false;
+  }
+
+  async doImport(): Promise<void> {
+    this.busy = true;
+    try {
+      this.msg = await ClassApi.importBackup(this.importText);
+      this.importText = '';
+      await this.reload();
+    } catch (e) {
+      this.msg = '导入失败：' + (e as Error).message;
+    }
+    this.busy = false;
+  }
+
+  async doChangeName(): Promise<void> {
+    this.busy = true;
+    try {
+      this.msg = await ClassApi.changeDisplayName(this.username.trim(), this.newName);
+      await this.reload();
+    } catch (e) {
+      this.msg = '修改失败：' + (e as Error).message;
+    }
+    this.busy = false;
+  }
+
+  async doChangePass(): Promise<void> {
+    this.busy = true;
+    try {
+      this.msg = await ClassApi.changePassword(this.username.trim(), this.oldPass, this.newPass, this.confirmPass);
+      this.oldPass = ''; this.newPass = ''; this.confirmPass = '';
+    } catch (e) {
+      this.msg = '修改失败：' + (e as Error).message;
     }
     this.busy = false;
   }
@@ -196,7 +297,7 @@ export struct MoreSheet {
   @Builder
   tabBar() {
     Row({ space: 6 }) {
-      ForEach(['分数', '金币', '日志', '初始化', '历程', '分组', '汇报', '硬件', '其它', '自动'], (label: string, i: number) => {
+      ForEach(['分数', '金币', '日志', '初始化', '历程', '分组', '汇报', '硬件', '其它', '自动', '惩罚', '排名'], (label: string, i: number) => {
         Button(label)
           .fontSize(12)
           .backgroundColor(this.tab === i ? '#3478f6' : '#f2f2f2')
@@ -253,6 +354,19 @@ export struct MoreSheet {
               Button('单抽').fontSize(13).layoutWeight(1).onClick(() => { this.doGacha(1); })
               Button('十连').fontSize(13).layoutWeight(1).onClick(() => { this.doGacha(10); })
             }
+            if (this.tab === 1) {
+              Text('金币兑换（汇率每次兑换后刷新）').fontSize(12).fontWeight(FontWeight.Bold)
+              TextInput({ placeholder: '兑换数量，如 10', text: this.exAmount })
+                .onChange((v: string) => { this.exAmount = v; })
+              Row({ space: 8 }) {
+                Button('学分 → 金币').fontSize(12).layoutWeight(1).onClick(() => { this.doExchange(true); })
+                Button('金币 → 学分').fontSize(12).layoutWeight(1).onClick(() => { this.doExchange(false); })
+              }
+              ForEach(this.goldLines, (l: string) => {
+                Text(l).fontSize(11).fontColor('#555555').width('100%').padding(6)
+                  .backgroundColor(Color.White).borderRadius(6)
+              }, (l: string, i: number) => `${i}-${l}`)
+            }
           }
 
           if (this.tab === 2) {
@@ -273,6 +387,10 @@ export struct MoreSheet {
               .onChange((v: string) => { this.initCount = v; })
             TextInput({ placeholder: '科目，逗号分隔', text: this.initSubjects })
               .onChange((v: string) => { this.initSubjects = v; })
+            Text('作业种类（可选，每行 科目=种类1,种类2；留空=整科已交）').fontSize(11).fontColor('#888888').width('100%')
+            TextArea({ placeholder: '语文=单元卷,练习册\n数学=口算', text: this.typesText })
+              .onChange((v: string) => { this.typesText = v; })
+              .height(80)
             Button('执行初始化').fontSize(13).onClick(() => { this.doInit(); })
             Text('已配置的作业种类').fontSize(13).fontWeight(FontWeight.Bold).width('100%')
             if (this.metaTypes.length === 0) {
@@ -348,13 +466,75 @@ export struct MoreSheet {
           }
 
           if (this.tab === 8) {
-            Text('职位 / 考试 / 备份 / 账号（只读）').fontSize(12).fontWeight(FontWeight.Bold)
+            Text('职位 / 考试 / 备份 / 账号').fontSize(12).fontWeight(FontWeight.Bold)
             ForEach(this.extra, (l: string) => {
               Text(l).fontSize(11).fontColor('#555555').width('100%').padding(6)
                 .backgroundColor(Color.White).borderRadius(6)
             }, (l: string, i: number) => `${i}-${l}`)
-            Text('账号权限由网页端角色决定；原生端只按班级密码鉴权。')
+            Text('导入备份（粘贴网页导出的 JSON，兼容 {data:{...}}，合并后整包保存）')
               .fontSize(11).fontColor('#888888').width('100%')
+            TextArea({ placeholder: '粘贴备份 JSON', text: this.importText })
+              .onChange((v: string) => { this.importText = v; })
+              .height(80)
+            Row({ space: 8 }) {
+              Button('导入并保存').fontSize(12).layoutWeight(1).onClick(() => { this.doImport(); })
+              Button('清空').fontSize(12).onClick(() => { this.importText = ''; })
+            }
+            Text('修改显示名称 / 密码（users 里按用户名定位）')
+              .fontSize(11).fontColor('#888888').width('100%')
+            TextInput({ placeholder: '用户名（users 的键）', text: this.username })
+              .onChange((v: string) => { this.username = v; })
+            TextInput({ placeholder: '新显示名称', text: this.newName })
+              .onChange((v: string) => { this.newName = v; })
+            Button('保存显示名称').fontSize(12).onClick(() => { this.doChangeName(); })
+            TextInput({ placeholder: '当前密码', text: this.oldPass })
+              .onChange((v: string) => { this.oldPass = v; })
+            TextInput({ placeholder: '新密码（至少 4 位）', text: this.newPass })
+              .onChange((v: string) => { this.newPass = v; })
+            TextInput({ placeholder: '确认新密码', text: this.confirmPass })
+              .onChange((v: string) => { this.confirmPass = v; })
+            Button('保存新密码').fontSize(12).onClick(() => { this.doChangePass(); })
+          }
+
+          if (this.tab === 10) {
+            Text('惩罚管理（分数低于 100 才能抽；完成时需见证人学号）')
+              .fontSize(11).fontColor('#888888').width('100%')
+            TextInput({ placeholder: '学号', text: this.sid })
+              .onChange((v: string) => { this.sid = v; })
+            Button('🎲 抽取惩罚').fontSize(13).onClick(() => { this.doDrawPun(); })
+            ForEach(ClassApi.punLines(this.raw, this.sid), (l: string) => {
+              Text(l).fontSize(11).fontColor('#555555').width('100%').padding(6)
+                .backgroundColor(Color.White).borderRadius(6)
+            }, (l: string, i: number) => `${i}-${l}`)
+            TextInput({ placeholder: '惩罚 ID（点上方列表里的 [id]）', text: this.punId })
+              .onChange((v: string) => { this.punId = v; })
+            TextInput({ placeholder: '见证人学号', text: this.witnessSid })
+              .onChange((v: string) => { this.witnessSid = v; })
+            Row({ space: 8 }) {
+              Button('成功完成').fontSize(12).layoutWeight(1)
+                .backgroundColor(this.punSuccess ? '#3478f6' : '#f2f2f2')
+                .fontColor(this.punSuccess ? Color.White : '#333333')
+                .onClick(() => { this.punSuccess = true; })
+              Button('未能完成').fontSize(12).layoutWeight(1)
+                .backgroundColor(!this.punSuccess ? '#3478f6' : '#f2f2f2')
+                .fontColor(!this.punSuccess ? Color.White : '#333333')
+                .onClick(() => { this.punSuccess = false; })
+            }
+            Button('确认完成').fontSize(13).onClick(() => { this.doCompletePun(); })
+            Text('📚 惩罚池').fontSize(12).fontWeight(FontWeight.Bold)
+            ForEach(this.poolLines, (l: string) => {
+              Text(l).fontSize(11).fontColor('#555555').width('100%').padding(6)
+                .backgroundColor(Color.White).borderRadius(6)
+            }, (l: string, i: number) => `${i}-${l}`)
+          }
+
+          if (this.tab === 11) {
+            Text('排名（个人 TOP20 / 分组均分 / 组内 / 分数分布）')
+              .fontSize(11).fontColor('#888888').width('100%')
+            ForEach(this.rankLines, (l: string) => {
+              Text(l).fontSize(11).fontColor('#555555').width('100%').padding(6)
+                .backgroundColor(Color.White).borderRadius(6)
+            }, (l: string, i: number) => `${i}-${l}`)
           }
 
           if (this.tab === 4) {

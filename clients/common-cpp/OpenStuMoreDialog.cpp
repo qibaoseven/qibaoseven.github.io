@@ -21,6 +21,7 @@
 #include <QMessageBox>
 #include <QFile>
 #include <QFileInfo>
+#include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRandomGenerator>
@@ -130,6 +131,9 @@ void OpenStuMoreDialog::buildUi() {
     m_subjects = new QLineEdit(QStringLiteral("语文,数学"), initPage);
     iform->addRow(QStringLiteral("学生数"), m_count);
     iform->addRow(QStringLiteral("科目（逗号分隔）"), m_subjects);
+    m_types = new QLineEdit(initPage);
+    m_types->setPlaceholderText(QStringLiteral("语文=单元卷,练习册;数学=口算（可留空）"));
+    iform->addRow(QStringLiteral("作业种类 unit=type1,type2"), m_types);
     iv->addLayout(iform);
     auto* warn = new QLabel(QStringLiteral("⚠ 初始化会重建作业数据（学生数 × 科目），已有作业记录会清空。"), initPage);
     warn->setWordWrap(true);
@@ -142,6 +146,14 @@ void OpenStuMoreDialog::buildUi() {
     m_metaText->setReadOnly(true);
     iv->addWidget(m_metaText, 1);
     m_tabs->addTab(initPage, QStringLiteral("初始化"));
+
+    // ---------- 排名 ----------
+    auto* rankPage = new QWidget(this);
+    auto* rkv = new QVBoxLayout(rankPage);
+    m_rankView = new QPlainTextEdit(rankPage);
+    m_rankView->setReadOnly(true);
+    rkv->addWidget(m_rankView, 1);
+    m_tabs->addTab(rankPage, QStringLiteral("排名"));
 
     // ---------- 历程 ----------
     auto* jPage = new QWidget(this);
@@ -176,6 +188,35 @@ void OpenStuMoreDialog::buildUi() {
     auto* bImport = new QPushButton(QStringLiteral("📥 导入备份 JSON（覆盖整班）"), extraPage);
     connect(bImport, &QPushButton::clicked, this, &OpenStuMoreDialog::importBackup);
     ev->addWidget(bImport);
+
+    // 账号：改显示名 / 改密码（users 按用户名定位）
+    auto* accForm = new QFormLayout();
+    m_accUser = new QLineEdit(extraPage);
+    m_accUser->setPlaceholderText(QStringLiteral("用户名（users 的键，如 root）"));
+    m_accName = new QLineEdit(extraPage);
+    m_accName->setPlaceholderText(QStringLiteral("新显示名称"));
+    accForm->addRow(QStringLiteral("用户名"), m_accUser);
+    accForm->addRow(QStringLiteral("显示名称"), m_accName);
+    ev->addLayout(accForm);
+    auto* bName = new QPushButton(QStringLiteral("保存显示名称"), extraPage);
+    connect(bName, &QPushButton::clicked, this, &OpenStuMoreDialog::changeDisplayName);
+    ev->addWidget(bName);
+    auto* passForm = new QFormLayout();
+    m_accOld = new QLineEdit(extraPage);
+    m_accOld->setEchoMode(QLineEdit::Password);
+    m_accNew = new QLineEdit(extraPage);
+    m_accNew->setEchoMode(QLineEdit::Password);
+    m_accConfirm = new QLineEdit(extraPage);
+    m_accConfirm->setEchoMode(QLineEdit::Password);
+    passForm->addRow(QStringLiteral("当前密码"), m_accOld);
+    passForm->addRow(QStringLiteral("新密码"), m_accNew);
+    passForm->addRow(QStringLiteral("确认新密码"), m_accConfirm);
+    ev->addLayout(passForm);
+    auto* bPass = new QPushButton(QStringLiteral("保存新密码"), extraPage);
+    connect(bPass, &QPushButton::clicked, this, &OpenStuMoreDialog::changeAccountPassword);
+    ev->addWidget(bPass);
+    m_accMsg = new QLabel(extraPage);
+    ev->addWidget(m_accMsg);
     // ---------------- 分组管理 ----------------
     auto* groupPage = new QWidget(this);
     auto* gpv = new QVBoxLayout(groupPage);
@@ -487,6 +528,7 @@ void OpenStuMoreDialog::onData(const QJsonObject& data) {
     m_data = data;
     fillTable();
     refreshGroupsView();
+    refreshRankView();
     refreshReportView();
     refreshExamView();
     refreshPunView();
@@ -798,7 +840,21 @@ void OpenStuMoreDialog::runInit() {
     QStringList subjects;
     for (const QString& s : parts) if (!s.trimmed().isEmpty()) subjects << s.trimmed();
     if (subjects.isEmpty()) { m_msg->setText(QStringLiteral("科目不能空")); return; }
-    m_api->initHomework(m_count->value(), subjects);
+
+    QJsonObject types;
+    if (m_types && !m_types->text().trimmed().isEmpty()) {
+        for (const QString& spec : m_types->text().split(';', Qt::SkipEmptyParts)) {
+            const int eq = spec.indexOf('=');
+            if (eq <= 0) continue;
+            const int idx = subjects.indexOf(spec.left(eq).trimmed());
+            if (idx < 0) continue;
+            QStringList vals;
+            for (const QString& v : spec.mid(eq + 1).split(',', Qt::SkipEmptyParts))
+                if (!v.trimmed().isEmpty()) vals << v.trimmed();
+            if (!vals.isEmpty()) types[QString::number(idx)] = QJsonArray::fromStringList(vals);
+        }
+    }
+    m_api->initHomework(m_count->value(), subjects, types);
 }
 
 void OpenStuMoreDialog::readJournal() {
@@ -841,6 +897,86 @@ void OpenStuMoreDialog::refreshGroupsView() {
                  .arg(names.isEmpty() ? QStringLiteral("（空）") : names.join(QStringLiteral("、")));
     }
     m_groupView->setPlainText(s);
+}
+
+// ======================= 排名 =======================
+void OpenStuMoreDialog::refreshRankView() {
+    if (!m_rankView) return;
+
+    struct SR { QString sid; QString name; double score; };
+    QVector<SR> rows;
+    const QJsonObject scores = m_data.value("scores").toObject();
+    for (auto it = scores.begin(); it != scores.end(); ++it) {
+        if (it.key() == QLatin1String("0")) continue;
+        SR r{it.key(), it.key(), 0.0};
+        if (it.value().isArray()) {
+            const QJsonArray a = it.value().toArray();
+            r.name = a.at(0).toString(r.name);
+            r.score = a.at(1).toDouble();
+        } else if (it.value().isObject()) {
+            const QJsonObject o = it.value().toObject();
+            r.name = o.value("name").toString(r.name);
+            r.score = o.value("score").toDouble();
+        }
+        rows.push_back(r);
+    }
+    std::sort(rows.begin(), rows.end(), [](const SR& a, const SR& b) { return a.score > b.score; });
+
+    QStringList lines;
+    lines << QStringLiteral("🏆 个人排名 TOP 20");
+    for (int i = 0; i < rows.size() && i < 20; ++i) {
+        lines << QStringLiteral("%1. %2（%3）  %4")
+                     .arg(i + 1).arg(rows[i].name, rows[i].sid)
+                     .arg(rows[i].score, 0, 'f', 1);
+    }
+
+    struct GR { QString name; double avg; int count; QStringList members; };
+    QVector<GR> grs;
+    const QJsonObject groups = m_data.value("groups").toObject();
+    for (auto it = groups.begin(); it != groups.end(); ++it) {
+        double sum = 0; int n = 0; QStringList names;
+        for (const QJsonValue& mv : it.value().toArray()) {
+            const QString sid = mv.toString();
+            if (sid == QLatin1String("0")) continue;
+            for (const SR& r : rows) {
+                if (r.sid == sid) {
+                    sum += r.score; n++;
+                    names << QStringLiteral("%1 %2").arg(r.name).arg(r.score, 0, 'f', 1);
+                    break;
+                }
+            }
+        }
+        if (n > 0) grs.push_back({it.key(), sum / n, n, names});
+    }
+    std::sort(grs.begin(), grs.end(), [](const GR& a, const GR& b) { return a.avg > b.avg; });
+
+    lines << QString() << QStringLiteral("👥 分组排名（按平均分）");
+    if (grs.isEmpty()) lines << QStringLiteral("（还没有分组）");
+    for (int i = 0; i < grs.size(); ++i) {
+        lines << QStringLiteral("%1. %2  均分 %3 · %4 人")
+                     .arg(i + 1).arg(grs[i].name)
+                     .arg(grs[i].avg, 0, 'f', 2).arg(grs[i].count);
+        lines << QStringLiteral("    组内：%1").arg(grs[i].members.join(QStringLiteral("、")));
+    }
+
+    lines << QString() << QStringLiteral("📊 分数分布（共 %1 人）").arg(rows.size());
+    const QVector<qint64> bounds{0, 60, 80, 100, 120, 140, 160, 180, 200, -1};
+    for (int i = 0; i + 1 < bounds.size(); ++i) {
+        int c = 0;
+        for (const SR& r : rows) {
+            const bool upperOk = bounds[i + 1] < 0 || r.score < bounds[i + 1];
+            if (r.score >= bounds[i] && upperOk) c++;
+        }
+        const QString left = QString::number(bounds[i]);
+        const QString right = bounds[i + 1] < 0 ? QStringLiteral("∞") : QString::number(bounds[i + 1]);
+        lines << QStringLiteral("%1-%2 分: %3 人 %4")
+                     .arg(left, right).arg(c)
+                     .arg(QString(c, QChar(0x2588)));
+    }
+    double sum = 0;
+    for (const SR& r : rows) sum += r.score;
+    lines << QStringLiteral("平均分 %1").arg(rows.isEmpty() ? 0.0 : sum / rows.size(), 0, 'f', 2);
+    m_rankView->setPlainText(lines.join('\n'));
 }
 
 void OpenStuMoreDialog::groupCreate() {
@@ -1265,4 +1401,43 @@ void OpenStuMoreDialog::importBackup() {
     m_api->saveClassData(m_data);
     m_msg->setText(QStringLiteral("已导入备份：") + QFileInfo(path).fileName());
     fillTable();
+}
+
+// ======================= 账号：改名 / 改密 =======================
+void OpenStuMoreDialog::changeDisplayName() {
+    const QString user = m_accUser->text().trimmed();
+    const QString name = m_accName->text().trimmed();
+    if (user.isEmpty() || name.isEmpty()) { m_accMsg->setText(QStringLiteral("用户名和名称都要填")); return; }
+    QJsonObject users = m_data.value("users").toObject();
+    if (!users.contains(user)) { m_accMsg->setText(QStringLiteral("找不到用户 ") + user); return; }
+    QJsonObject u = users.value(user).toObject();
+    u["display_name"] = name;
+    users[user] = u;
+    m_data["users"] = users;
+    m_api->saveClassData(m_data);
+    m_accMsg->setText(QStringLiteral("✓ 已把 ") + user + QStringLiteral(" 的显示名称改为「") + name + QStringLiteral("」"));
+    fillTable();
+}
+
+void OpenStuMoreDialog::changeAccountPassword() {
+    const QString user = m_accUser->text().trimmed();
+    const QString oldPass = m_accOld->text();
+    const QString newPass = m_accNew->text();
+    if (user.isEmpty()) { m_accMsg->setText(QStringLiteral("先填用户名")); return; }
+    if (newPass != m_accConfirm->text()) { m_accMsg->setText(QStringLiteral("两次新密码不一致")); return; }
+    if (newPass.length() < 4) { m_accMsg->setText(QStringLiteral("新密码至少 4 位")); return; }
+    QJsonObject users = m_data.value("users").toObject();
+    if (!users.contains(user)) { m_accMsg->setText(QStringLiteral("找不到用户 ") + user); return; }
+    QJsonObject u = users.value(user).toObject();
+    const QString stored = u.value("password").toString();
+    const QString hash = QString::fromLatin1(
+        QCryptographicHash::hash(oldPass.toUtf8(), QCryptographicHash::Sha256).toHex());
+    const bool ok = stored.startsWith(QStringLiteral("hashed:")) ? stored.mid(7) == hash : stored == oldPass;
+    if (!ok) { m_accMsg->setText(QStringLiteral("当前密码错误")); return; }
+    u["password"] = QStringLiteral("hashed:") + QString::fromLatin1(
+        QCryptographicHash::hash(newPass.toUtf8(), QCryptographicHash::Sha256).toHex());
+    users[user] = u;
+    m_data["users"] = users;
+    m_api->saveClassData(m_data);
+    m_accMsg->setText(QStringLiteral("✓ 密码已修改（sha256 存储）"));
 }

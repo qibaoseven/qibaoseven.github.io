@@ -48,6 +48,8 @@ private slots:
     void bindUid();
     void exchange(bool scoreToGold);
     void importBackup();
+    void changeDisplayName();
+    void changeAccountPassword();
     void onUuids(const QJsonObject& uuids);
     void onUidAdded(bool ok, const QString& message);
 
@@ -55,6 +57,7 @@ private:
     void buildUi();
     void fillTable();
     void refreshGroupsView();
+    void refreshRankView();
     void refreshReportView();
     void refreshExamView();
     void refreshPunView();
@@ -97,6 +100,13 @@ private:
     // 硬件登记
     QComboBox* m_uidStudent = nullptr;
     QLineEdit* m_uidHex = nullptr;
+    // 账号
+    QLineEdit* m_accUser = nullptr;
+    QLineEdit* m_accName = nullptr;
+    QLineEdit* m_accOld = nullptr;
+    QLineEdit* m_accNew = nullptr;
+    QLineEdit* m_accConfirm = nullptr;
+    QLabel* m_accMsg = nullptr;
     QPlainTextEdit* m_uidView = nullptr;
     QLabel* m_uidMsg = nullptr;
     // 金币兑换
@@ -109,7 +119,10 @@ private:
     // 初始化
     QSpinBox* m_count = nullptr;
     QLineEdit* m_subjects = nullptr;
+    QLineEdit* m_types = nullptr;
     QPlainTextEdit* m_metaText = nullptr;
+    // 排名
+    QPlainTextEdit* m_rankView = nullptr;
     // 历程
     QComboBox* m_journalStudent = nullptr;
     QPlainTextEdit* m_journalText = nullptr;

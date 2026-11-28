@@ -272,7 +272,7 @@ static void usage() {
         "  openstu-cli logs [--n 30]                                      最近操作日志\n"
         "  openstu-cli groups                                            分组与组均分\n\n"
         "作业初始化 / 种类 / 绑卡（对应「作业初始化 / 硬件登记」）:\n"
-        "  openstu-cli init --students 51 --subjects 语文,数学 [--start 2026-09-01]\n"
+        "  openstu-cli init --students 51 --subjects 语文,数学 [--start 2026-09-01] [--types \"语文=单元卷,练习册;数学=口算\"]\n"
         "  openstu-cli types                                             已配置的作业种类\n"
         "  openstu-cli uid 12:34:56:78:9A:BC:DE 23 [--subject 0] [--type 1]\n"
         "  openstu-cli uids                                              全班卡号字典\n\n"
@@ -285,7 +285,10 @@ static void usage() {
         "  openstu-cli exam-add 23 数学 期中 92 --full 100               录入考试成绩\n"
         "  openstu-cli report                                            今日汇报状态\n"
         "  openstu-cli backup openstu-backup.json                        导出整班 JSON\n"
-        "  openstu-cli account                                           显示服务器/班级/账号\n\n"
+        "  openstu-cli restore openstu-backup.json                       导入备份（合并后保存）\n"
+        "  openstu-cli account                                           显示服务器/班级/账号\n"
+        "  openstu-cli account-name --user root --name 老师                改显示名称\n"
+        "  openstu-cli account-pass --user root --old 旧 --new 新 --confirm 新  改密码\n\n"
         "  自动事件（对应网页 autoEvents）\n"
         "  openstu-cli events                                            事件列表\n"
         "  openstu-cli event-add \"每周一加分\" --freq weekly:1 --targets all --change +1\n"
@@ -359,7 +362,7 @@ int main(int argc, char** argv) {
 
         const bool needCfg = cmd == "status" || cmd == "list" || cmd == "submit" || cmd == "watch" ||
             cmd == "positions" || cmd == "position-add" || cmd == "position-join" || cmd == "pay" ||
-            cmd == "exam" || cmd == "exam-add" || cmd == "report" || cmd == "backup" || cmd == "account" ||
+            cmd == "exam" || cmd == "exam-add" || cmd == "report" || cmd == "backup" || cmd == "restore" || cmd == "account" || cmd == "account-name" || cmd == "account-pass" ||
             cmd == "events" || cmd == "event-add" || cmd == "event-del" || cmd == "event-run" ||
             cmd == "exchange" || cmd == "group-create" || cmd == "group-add" || cmd == "group-remove" ||
                              cmd == "classinfo" || cmd == "scores" || cmd == "score" || cmd == "gold" ||
@@ -496,7 +499,7 @@ int main(int argc, char** argv) {
             std::vector<std::string> pos;
             auto f = parseFlags(argc, argv, pos);
             int students = f.count("students") ? atoi(f["students"].c_str()) : 0;
-            if (students <= 0) die("用法: init --students 51 --subjects 语文,数学 [--start 2026-09-01]");
+            if (students <= 0) die("用法: init --students 51 --subjects 语文,数学 [--start 2026-09-01] [--types 语文=单元卷,练习册]");
             std::vector<std::string> subs;
             if (f.count("subjects")) {
                 std::string cur;
@@ -507,7 +510,8 @@ int main(int argc, char** argv) {
                 if (!cur.empty()) subs.push_back(cur);
             }
             if (subs.empty()) die("--subjects 至少要有一个科目，如 语文,数学");
-            return extra::cmdInit(c, students, subs, f.count("start") ? f["start"] : "");
+            return extra::cmdInit(c, students, subs, f.count("start") ? f["start"] : "",
+                                  f.count("types") ? f["types"] : "");
         }
         if (cmd == "uid") {
             std::vector<std::string> pos;
@@ -551,6 +555,12 @@ int main(int argc, char** argv) {
             std::vector<std::string> pos;
             parseFlags(argc, argv, pos);
             return extra::cmdBackup(c, pos.empty() ? "openstu-backup.json" : pos[0]);
+        }
+        if (cmd == "restore") {
+            std::vector<std::string> pos;
+            parseFlags(argc, argv, pos);
+            if (pos.empty()) die("用法: restore openstu-backup.json");
+            return extra::cmdRestore(c, pos[0]);
         }
         if (cmd == "account") return extra::cmdAccount(c);
         if (cmd == "events") return extra::cmdEvents(c);

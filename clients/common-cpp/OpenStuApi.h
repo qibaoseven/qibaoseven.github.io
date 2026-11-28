@@ -30,7 +30,8 @@ public:
     void fetchClassData();
     void saveClassData(const QJsonObject& data);
     void fetchMeta();
-    void initHomework(int studentCount, const QStringList& subjects);
+    void initHomework(int studentCount, const QStringList& subjects,
+                      const QJsonObject& types = QJsonObject(), const QString& startDate = QString());
     void fetchJournal(int studentId);
     void addJournal(int studentId, const QString& text);
     // ---- 硬件登记（UID ↔ 学号）----

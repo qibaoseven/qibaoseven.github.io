@@ -5,6 +5,7 @@
 #include <random>
 #include <tuple>
 #include <ctime>
+#include "sha256.h"
 
 namespace extra {
 
@@ -329,7 +330,8 @@ inline int cmdTypes(const Client& c) {
 }
 
 // 作业初始化：学生数 + 科目名（逗号分隔）；可选 --start YYYY-MM-DD
-inline int cmdInit(const Client& c, int students, const std::vector<std::string>& subjects, const std::string& start) {
+inline int cmdInit(const Client& c, int students, const std::vector<std::string>& subjects,
+                   const std::string& start, const std::string& typesSpec = "") {
     js::Value names = js::Value::obj();
     for (size_t i = 0; i < subjects.size(); ++i) {
         names.set(std::to_string(i), js::Value::str(subjects[i]));
@@ -340,6 +342,43 @@ inline int cmdInit(const Client& c, int students, const std::vector<std::string>
         .set("subject_names", names);
     if (subjects.empty()) { std::printf("至少要有一个科目\n"); return 1; }
     if (!start.empty()) body.set("start_date", js::Value::str(start));
+
+    if (!typesSpec.empty()) {
+        auto trim = [](const std::string& s) {
+            size_t b = s.find_first_not_of(" \t");
+            if (b == std::string::npos) return std::string();
+            size_t e = s.find_last_not_of(" \t");
+            return s.substr(b, e - b + 1);
+        };
+        js::Value types = js::Value::obj();
+        size_t pos = 0;
+        while (pos <= typesSpec.size()) {
+            size_t semi = typesSpec.find(';', pos);
+            const std::string spec = trim(typesSpec.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos));
+            const size_t eq = spec.find('=');
+            if (eq != std::string::npos) {
+                const std::string subj = trim(spec.substr(0, eq));
+                int idx = -1;
+                for (size_t i = 0; i < subjects.size(); ++i) if (subjects[i] == subj) { idx = (int)i; break; }
+                if (idx >= 0) {
+                    js::Value arr = js::Value::arr();
+                    std::string v = spec.substr(eq + 1);
+                    size_t cp = 0;
+                    while (cp <= v.size()) {
+                        size_t cm = v.find(',', cp);
+                        const std::string item = trim(v.substr(cp, cm == std::string::npos ? std::string::npos : cm - cp));
+                        if (!item.empty()) arr.push(js::Value::str(item));
+                        if (cm == std::string::npos) break;
+                        cp = cm + 1;
+                    }
+                    if (!arr.a.empty()) types.set(std::to_string(idx), arr);
+                }
+            }
+            if (semi == std::string::npos) break;
+            pos = semi + 1;
+        }
+        if (!types.o.empty()) body.set("types", types);
+    }
 
     js::Value r = c.post("/api/class/" + c.cfg.classId + "/homework/init", body, true);
     std::printf("✓ 初始化成功：%d 人 × %zu 科\n", students, subjects.size());
@@ -537,6 +576,86 @@ inline int cmdBackup(const Client& c, const std::string& path) {
     std::fwrite(json.data(), 1, json.size(), f);
     std::fclose(f);
     std::printf("✓ 已导出班级数据 %zu 字节 → %s\n", json.size(), path.c_str());
+    return 0;
+}
+
+inline int cmdRestore(const Client& c, const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) { std::printf("读不了 %s\n", path.c_str()); return 1; }
+    std::string text;
+    char buf[4096];
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+    std::fclose(f);
+
+    js::Value incoming;
+    try { incoming = js::parse(text); }
+    catch (const std::exception& e) { std::printf("JSON 解析失败: %s\n", e.what()); return 1; }
+    if (!incoming.isObj()) { std::printf("备份顶层不是对象\n"); return 1; }
+    if (incoming.o.find("scores") == incoming.o.end() && incoming["data"].isObj()) incoming = incoming["data"];
+
+    js::Value data = loadClassData(c);
+    if (!data.isObj()) { std::printf("班级数据读取失败\n"); return 1; }
+
+    int merged = 0;
+    for (auto& kv : incoming.o) {
+        const std::string& k = kv.first;
+        if (k == "METADATA") continue;
+        if (k == "logs" && kv.second.isArr()) {
+            js::Value arr = js::Value::arr();
+            for (const auto& x : kv.second.a) arr.push(x);
+            if (data["logs"].isArr()) for (const auto& x : data["logs"].a) arr.push(x);
+            std::sort(arr.a.begin(), arr.a.end(), [](const js::Value& x, const js::Value& y) {
+                return x["timestamp"].asStr() > y["timestamp"].asStr();
+            });
+            if (arr.a.size() > 2000) arr.a.resize(2000);
+            data.set(k, arr);
+        } else if (kv.second.isObj() && data[k].isObj()) {
+            js::Value target = data[k];
+            for (auto& sub : kv.second.o) target.set(sub.first, sub.second);
+            data.set(k, target);
+        } else {
+            data.set(k, kv.second);
+        }
+        ++merged;
+    }
+    saveClassData(c, data);
+    std::printf("✓ 已导入 %d 个数据键（日志按时间合并，最多 2000 条）\n", merged);
+    return 0;
+}
+
+inline int cmdAccountName(const Client& c, const std::string& user, const std::string& name) {
+    js::Value data = loadClassData(c);
+    js::Value users = data["users"];
+    if (!users.isObj()) { std::printf("班级数据里没有 users\n"); return 1; }
+    if (users.o.find(user) == users.o.end()) { std::printf("找不到用户 %s\n", user.c_str()); return 1; }
+    js::Value u = users[user];
+    u.set("display_name", js::Value::str(name));
+    users.set(user, u);
+    data.set("users", users);
+    saveClassData(c, data);
+    std::printf("✓ %s 的显示名称已改为「%s」\n", user.c_str(), name.c_str());
+    return 0;
+}
+
+inline int cmdAccountPass(const Client& c, const std::string& user, const std::string& oldPass,
+                          const std::string& newPass, const std::string& confirm) {
+    if (newPass != confirm) { std::printf("两次输入的新密码不一致\n"); return 1; }
+    if (newPass.size() < 4) { std::printf("新密码至少 4 位\n"); return 1; }
+    js::Value data = loadClassData(c);
+    js::Value users = data["users"];
+    if (!users.isObj()) { std::printf("班级数据里没有 users\n"); return 1; }
+    if (users.o.find(user) == users.o.end()) { std::printf("找不到用户 %s\n", user.c_str()); return 1; }
+    js::Value u = users[user];
+    const std::string stored = u["password"].asStr();
+    const std::string oldHash = sha::hex256(oldPass);
+    const bool ok = stored.rfind("hashed:", 0) == 0 ? stored.substr(7) == oldHash : stored == oldPass;
+    if (!ok) { std::printf("当前密码错误\n"); return 1; }
+    u.set("password", js::Value::str("hashed:" + sha::hex256(newPass)));
+    users.set(user, u);
+    data.set("users", users);
+    saveClassData(c, data);
+    std::printf("✓ 密码已修改（sha256 存储）\n");
     return 0;
 }
 
