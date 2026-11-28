@@ -97,9 +97,9 @@ job：`cli` / `python-cli` / `qt` / `android` / `swift-macos` / `swift-ios` / `h
 - `harmony` 是 `continue-on-error: true`：先装 `@ohos/hvigor`（华为 npm 源 `https://repo.harmonyos.com/npm/`），再尝试下载 command-line-tools。**HarmonyOS SDK 在华为开发者站，要登录同意协议，公开 runner 拉不到**；要真编就配 Secret `HOS_CLI_URL` 指向可直链的 zip，或用预装 DevEco 的自托管 runner。
 - Android 相关的坑（都已在 workflow 里绕过）：`setup-android` 不可用 → 用 runner 预装 SDK；`macos-14` 会被 cancel → 用 `macos-latest`；debug keystore 不可写 → 建 `$HOME/.android`、`$HOME/.config/.android` 并 chmod，设 `ANDROID_USER_HOME`（**不要**设 `ANDROID_SDK_HOME`，会让 AGP 崩）；Gradle 9.9 与 AGP 8.5 不兼容 → 固定 `gradle-version: "8.7"`。
 
-## 6. 功能矩阵（截至交接）
+## 6. 功能矩阵（第二轮补全后）
 
-图例：✅ 与网页一致；🟡 只读/部分；❌ 无
+图例：✅ 与网页逻辑一致（含本轮补全）；🟡 只读/部分；❌ 无
 
 | 页面 | CLI | Qt/KDE | Android | Swift | 鸿蒙 |
 |---|---|---|---|---|---|
@@ -107,33 +107,45 @@ job：`cli` / `python-cli` / `qt` / `android` / `swift-macos` / `swift-ios` / `h
 | 我的分数 | ✅ | 🟡 | 🟡 | 🟡 | 🟡 |
 | 分数管理 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 分组 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 排名 | ✅ | 🟡 | 🟡 | 🟡 | 🟡 |
+| 排名（组榜 + 分布） | ✅ info rank | ✅ 排名页 | ✅ | ✅ | ✅ |
 | 每日汇报 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 金币 | ✅ | ✅ 兑换 | 🟡 | 🟡 | 🟡 |
-| 抽奖 | ✅ | ✅ | 🟡 | 🟡 | 🟡 |
+| 金币（含兑换/汇率/流水） | ✅ exchange | ✅ 兑换 | ✅ | ✅ | ✅ |
+| 抽奖（含记录/奖励池） | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 日志 | ✅ | ✅ 筛选 | ✅ 筛选 | ✅ 筛选 | ✅ 筛选 |
-| 备份 | ✅ | ✅ 导入 | 🟡 | 🟡 | 🟡 |
-| 账号 | ✅ | 🟡 | 🟡 | 🟡 | 🟡 |
+| 备份（导出 + 导入） | ✅ restore | ✅ 导入 | ✅ | ✅ | ✅ |
+| 账号（改名 / 改密） | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 职位 | ✅ | ✅ | 🟡 | 🟡 | 🟡 |
-| 作业 | 🟡 | ✅ 只读种类 | ✅ | ✅ | ✅ |
+| 作业（初始化 + 科目/种类增删） | ✅ init --types | ✅ | ✅ | ✅ | ✅ |
 | 硬件 | ✅ | ✅ | ✅ | ✅ macOS 串口 | ✅ |
 | 历程 | ✅ 全班 | ✅ | ✅ | ✅ | ✅ |
 | 考试 | ✅ | ✅ | ✅ | ✅ | 🟡 |
-| 惩罚 | 🟡 info | ✅ | ❌ | ❌ | ❌ |
+| 惩罚（抽/完成/池） | ✅ punish | ✅ | ✅ | ✅ | ✅ |
 | 自动事件 | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | 选班 | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-## 7. 还没做完的（共 7 类，约 27 个功能点）
+> 本轮把原第 7 节的 7 类缺口全部补齐（见下）。C++ CLI 与 Python CLI 已在本机编译/语法验证并做了离线逻辑测试；
+> Qt6、Android、Swift、鸿蒙四端本轮改动因本机没有对应工具链（Qt6 dev / Android SDK / Xcode / DevEco），
+> **代码已写但没有本地编译**，上表按「逻辑已对齐」记 ✅，编译验证仍需在各自环境跑一遍。
 
-1. **惩罚管理**：Android / Swift / 鸿蒙（Qt 已是完整实现，照 `OpenStuMoreDialog` 的 `drawPunishment/completePunishment` 抄即可）。
-   数据结构：`punishments.punishments`（按稀有度分组，`probability` 当权重）、`userPunishments.active/completed`。
-2. **金币兑换/历史**：Android / Swift / 鸿蒙（Qt 有 `exchange(bool)`，读 `exchangeRate.score_to_gold`、`gold_to_score`）。
-3. **账号改显示名 / 改密码**：五端都只有展示。网页逻辑在 `js/pages/account.js`，先确认后端存哪儿再动手。
-4. **作业科目/种类增删**：五端只能初始化，不能编辑。网页在 `js/pages/homework.js`（`initAddType` / `initAddSubject`）。
-5. **备份导入**：Android / Swift / 鸿蒙 / CLI（Qt 已实现，`importBackup()`：读 JSON → 兼容 `{data:{...}}` → 二次确认 → `saveClassData`）。
-6. **排名组榜 + 分数分布图**：Qt / Android / Swift / 鸿蒙（CLI 的 `info rank` 已算组均分与分布）。
-7. **抽奖记录 / 奖励池预览**：Android / Swift / 鸿蒙（CLI `info gacha`、Qt 抽奖页已有）。
+## 7. 本轮补全记录与剩余验证
 
+已完成（对应原 7 类缺口）：
+
+1. **惩罚管理**：Android `MoreViewModel.drawPunishment/completePunishment` + `PunishmentPanel`；Swift `MoreStore` 同名方法 + `PunishmentPage`；鸿蒙 `ClassApi.drawPunishment/completePunishment` + 「惩罚」tab；CLI 新增 `punish`（`--student` 抽、`--complete ID` 完成）。算法与网页一致：`<100` 分才能抽、按 `probability` 权重抽、`time[0]` 为 `Nd` 则按天否则 1 小时、成功/失败金币 = `score[i] * 10`。
+2. **金币兑换/历史**：三端补兑换 UI（学分↔金币，读 `exchangeRate`，每次兑换后 0.95~1.05 抖动并写 `last_updated`）；抽奖记录与奖励池预览见第 7 条。
+3. **账号改名/改密**：五端齐。密码统一写 `hashed:<sha256>`，校验兼容旧明文。CLI 用 `account-name` / `account-pass`；Qt 在「其它」页加表单。
+4. **作业科目/种类增删**：初始化接口补 `types` 字段（`{科目索引: [种类名]}`）。Android 可增删科目并逐科填种类；Swift 同；鸿蒙用「每行 科目=种类1,种类2」文本；Qt 初始化页加一行 `科目=种类1,种类2;...`；CLI `init --types`。
+5. **备份导入**：Android/Swift/鸿蒙补「粘贴 JSON → 合并 → 整包保存」，兼容 `{data:{...}}`，日志按 `timestamp` 倒序合并并截 2000；CLI 新增 `restore`（Python/C++）。
+6. **排名组榜 + 分数分布**：Qt 新增「排名」页（个人 TOP20 / 分组均分 / 组内 / 9 档分布）；Android `RankPanel`、Swift `RankPage`、鸿蒙 `rankLines` 同口径。
+7. **抽奖记录 / 奖励池预览**：三端在金币页补 logs 过滤（`抽奖消耗` / `十连抽消耗`）与 `rewards` 列表（含 `hidden_rewards`）。
+
+剩余（需要在各自环境验证/收尾）：
+
+- [ ] Android：`./gradlew assembleDebug`（本机无 Android SDK/Gradle）。
+- [ ] Swift：`xcodegen generate && xcodebuild`（本机无 Xcode）。
+- [ ] 鸿蒙：DevEco 构建（本机无 SDK，且 CI 编不起来）。
+- [ ] Qt6：`cmake -S clients -B build && cmake --build build`（本机缺 Qt6 开发库）。
+- [ ] 真机回归：惩罚/兑换/改密三条写路径都要在真实班级数据上跑一遍（都是整包 POST，写坏会覆盖整班）。
 ## 8. 关键数据与接口
 
 - 鉴权：`X-Password` + `X-Password-Hash`（sha256 hex）。
