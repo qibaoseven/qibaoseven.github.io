@@ -254,7 +254,7 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
     <input type="submit" value="保存（可反复修改）" style="width:100%;padding:12px;font-size:16px;">
   </form>
   <p style="color:#c00;font-size:14px;line-height:1.6;">
-    <b>保存后刷一次卡</b>才会退出配网并开始工作；刷卡即锁定，要重配只能按 RST。
+    保存后设备会<b>自动重启</b>并开始工作，不需要刷卡；要重配随时可以进行。
   </p>
   <p style="color:#888;font-size:13px;line-height:1.6;">
     服务器地址：官方是 <code>os-stu.netlify.app</code>；自己部署的就填自己的域名（如 <code>ostu.kdnd.fr</code>），
@@ -267,8 +267,7 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 )rawliteral";
 
 // ----------------------------------------
-// 开 AP 配网，阻塞到「保存过 + 刷一次卡」才返回
-// 刷卡前可以反复修改，刷卡即锁定
+// 开 AP 配网：保存成功即自动重启，不再要求刷一次卡确认
 // ----------------------------------------
 bool getWifi() {
   WiFi.persistent(false);
@@ -291,7 +290,8 @@ bool getWifi() {
 
   ESP8266WebServer server(80);
 
-  bool saved = false;                    // 本次配网有没有成功保存过
+  bool saved    = false;                 // 本次配网有没有成功保存过
+  bool wantExit = false;                 // 保存成功 → 本轮回合结束，重启进正常流程
 
   server.on("/", HTTP_GET, [&server]() {
     String page = FPSTR(PAGE_HTML);
@@ -301,7 +301,7 @@ bool getWifi() {
     server.send(200, "text/html; charset=utf-8", page);
   });
 
-  server.on("/save", HTTP_POST, [&server, &saved]() {
+  server.on("/save", HTTP_POST, [&server, &saved, &wantExit]() {
     String ssid = server.arg("ssid");   ssid.trim();
     String pwd  = server.arg("pwd");    pwd.trim();
     String srv  = server.arg("server_host"); srv.trim();
@@ -344,9 +344,12 @@ bool getWifi() {
     server.send_P(200, "text/html; charset=utf-8",
       saved
         ? "<meta charset='utf-8'><h3>已保存。</h3>"
-          "<p>还可以继续改并再次保存；<b>确认无误后刷一次卡</b>，"
-          "设备会退出配网并开始工作。刷卡后配置就锁定了。</p><a href='/'>返回继续改</a>"
+          "<p>设备将在 1 秒后自动重启并开始工作，不需要再刷卡。"
+          "如果重启后又回到这个页面，说明 WiFi 连不上或配置被服务器拒绝，"
+          "重新填一遍即可。</p>"
         : "<meta charset='utf-8'><h3>写入失败（存储异常），请重试。</h3>");
+
+    if (saved) wantExit = true;          // 保存成功就退出，不再等刷卡
   });
 
   server.onNotFound([&server]() {
@@ -356,37 +359,14 @@ bool getWifi() {
 
   server.begin();
 
-  // 一直等：网页可以反复改，第一张卡刷上来才算确认
-  uint8_t  uid[CARD_UID_MAX];
-  uint32_t lastPoll = 0;
+  // 保存成功就退出；网页在退出前仍然可以反复改并再次保存
   while (true) {
     server.handleClient();
 
-    if (millis() - lastPoll >= AP_CARD_POLL_MS) {
-      lastPoll = millis();
-      int n = cardPoll(uid, CARD_UID_MAX);
-      if (n > 0) {
-        char hex[3 * CARD_UID_MAX + 1];
-        uidToHex(uid, (uint8_t)n, hex);
-        Serial.printf("[ap] card=%s\n", hex);
-
-        bool complete = saved
-                     && wifiSsid[0] != '\0'
-                     && classId[0] != '\0'
-                     && classPassword[0] != '\0';
-        if (!complete) {
-          // 还没保存成功就刷卡：不当确认，只提示，免得半套配置被锁
-          lcdset("Card seen", "save first");
-          Serial.println("[ap] card ignored: config not saved yet");
-          delay(1200);
-          lcdset("AP: OpenStu", ip.c_str());
-          continue;
-        }
-
-        lcdset("Config locked", "restarting");
-        Serial.println("[ap] card confirm, leaving config mode");
-        break;
-      }
+    if (wantExit) {
+      lcdset("Saved", "restarting");
+      Serial.println("[ap] config saved, leaving config mode");
+      break;
     }
 
     delay(2);
