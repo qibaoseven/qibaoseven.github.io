@@ -33,16 +33,38 @@ ESP8266 + 读卡芯片 + LCD1602。本版把三个物理按键全部删掉，只
 | MISO | D6 / GPIO12 |
 | MOSI | D7 / GPIO13 |
 | SDA(SS) | D8 / GPIO15 |
-| RST | D0 / GPIO16 |
+| RST | **3.3V**（不用 GPIO，D0 让给 LCD；库内走软复位） |
 | IRQ | 不接 |
 
-**PN532（I2C，和 LCD 共用总线）**：VCC→3.3V、GND→GND、SDA→D2/GPIO4、SCL→D1/GPIO5。
+**LCD1602（并口 4 位，不用 I2C 背板）**
+
+| LCD 脚 | 接到 |
+|---|---|
+| 1 VSS | GND |
+| 2 VDD | 5V（VU） |
+| 3 V0 | GND（太黑就串 1k~4.7k） |
+| 4 RS | D3 / GPIO0 |
+| 5 RW | GND |
+| 6 E | D0 / GPIO16 |
+| 7~10 D0~D3 | 悬空（4 位模式不用） |
+| 11 D4 | D1 / GPIO5 |
+| 12 D5 | D2 / GPIO4 |
+| 13 D6 | TX / GPIO1 |
+| 14 D7 | RX / GPIO3 |
+| 15 A | 5V |
+| 16 K | GND（背光太亮可串 100~330Ω） |
+
+> D6/D7 占了 UART 的 TX/RX，**串口调试因此不可用**，日志靠配网页；
+> 需要用 esptool 救砖时，先把这两根线拔掉。
+
+**PN532（I2C）**：VCC→3.3V、GND→GND、SDA→D2/GPIO4、SCL→D1/GPIO5。
+注意 D2/D1 现在是 LCD 的 D5/D4，**PN532 与并口 LCD 不能同时接**。
 
 ## 已空出的引脚
 
 | 原按键 | 引脚 | 现在 |
 |---|---|---|
-| BUTTON1 | GPIO0 | 空出（这个脚低电平会进下载模式，删掉正好） |
+| BUTTON1 | GPIO0 | 现在给 LCD 的 RS（RS 是输入脚，上电不会拉低，不影响启动） |
 | BUTTON2 | GPIO2 | 空出（上电必须为高，本身就不适合挂按键） |
 | BUTTON3 | GPIO3 | 空出，**RX 交还串口**，可以用串口发命令了 |
 
@@ -143,7 +165,7 @@ ESP8266 + 读卡芯片 + LCD1602。本版把三个物理按键全部删掉，只
 ```bash
 arduino-cli core install esp8266:esp8266 \
   --additional-urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
-arduino-cli lib install "MFRC522" "Adafruit PN532" "LiquidCrystal I2C"
+arduino-cli lib install "MFRC522" "Adafruit PN532" "LiquidCrystal"
 arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 homework   # 目录名需为 homework
 ```
 

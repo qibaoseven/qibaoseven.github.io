@@ -2,18 +2,25 @@
 #define HOMEWORK_SCREEN_H
 
 #include <Arduino.h>
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
+#include <LiquidCrystal.h>
 
-// LCD1602 + I2C 转接板。常见地址 0x27 或 0x3F；
-// 固件开机时会自动探测，取先应答的那个（都不用改代码）
-#define LCD_ADDR 0x27
-#define LCD_COLS 16
-#define LCD_ROWS 2
+// LCD1602 并口 4 位：RS / E / D4~D7 直接由 GPIO 驱动，不用 I2C 背板。
+// 接线（NodeMCU）：
+//    VSS GND | VDD 5V | V0 GND | RW GND
+//    RS D3(0) | E D0(16) | D4 D1(5) | D5 D2(4) | D6 TX(1) | D7 RX(3)
+//    A 5V | K GND
+// 注意：D6/D7 占了 TX/RX，串口调试因此不可用；救砖烧录前拔掉这两根。
+#define LCD_RS_PIN 0     // D3
+#define LCD_EN_PIN 16    // D0
+#define LCD_D4_PIN 5     // D1
+#define LCD_D5_PIN 4     // D2
+#define LCD_D6_PIN 1     // TX
+#define LCD_D7_PIN 3     // RX
+#define LCD_COLS   16
+#define LCD_ROWS   2
 
-// 对象定义在 screen.cpp，这里只做声明，避免多编译单元重复定义
-// 用指针是为了开机时自动识别 0x27 / 0x3F 两种常见转接板地址
-extern LiquidCrystal_I2C* lcd;
+// 对象在 screen.cpp，这里只做声明
+extern LiquidCrystal* lcd;
 
 // 必须在 setup() 最开始调用一次
 void screeninit();

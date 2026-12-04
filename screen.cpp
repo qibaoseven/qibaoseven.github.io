@@ -1,25 +1,18 @@
 #include "screen.h"
 
-// 两个常见地址各建一个对象，开机按总线应答选一个
-static LiquidCrystal_I2C lcd27(LCD_ADDR, LCD_COLS, LCD_ROWS);
-static LiquidCrystal_I2C lcd3f(0x3F, LCD_COLS, LCD_ROWS);
+// 并口 4 位没有应答可查，初始化成不成功只能看屏幕
+static LiquidCrystal lcdDev(LCD_RS_PIN, LCD_EN_PIN, LCD_D4_PIN,
+                            LCD_D5_PIN, LCD_D6_PIN, LCD_D7_PIN);
 
-LiquidCrystal_I2C* lcd = &lcd27;
-
-// I2C 扫描：0x27 不应答就试 0x3F，都不应答就退回 0x27
-static uint8_t pickLcdAddr() {
-  Wire.beginTransmission(0x27);
-  if (Wire.endTransmission() == 0) return 0x27;
-  Wire.beginTransmission(0x3F);
-  if (Wire.endTransmission() == 0) return 0x3F;
-  return 0x27;
-}
+LiquidCrystal* lcd = &lcdDev;
 
 void screeninit() {
-  Wire.begin();
-  lcd = (pickLcdAddr() == 0x3F) ? &lcd3f : &lcd27;
-  lcd->init();
-  lcd->backlight();
+  // GPIO1/GPIO3 上电默认是 UART 的 TX/RX，必须先切回普通 GPIO，
+  // 否则 digitalWrite 打不动这两根线，D6/D7 永远发不出数据
+  pinMode(LCD_D6_PIN, FUNCTION_3);
+  pinMode(LCD_D7_PIN, FUNCTION_3);
+  lcd->begin(LCD_COLS, LCD_ROWS);
+  lcd->clear();
 }
 
 // 逐字节打印并截到一行宽度：超长会把第二行挤乱，长 SSID 尤其明显

@@ -12,7 +12,7 @@
 //     RC522 MISO -> D6 (GPIO12)
 //     RC522 MOSI -> D7 (GPIO13)
 //     RC522 SDA(SS) -> D8 (GPIO15)
-//     RC522 RST  -> D0 (GPIO16)
+//     RC522 RST  -> 3.3V（不用 GPIO；D0 让给 LCD 的 E）
 //     RC522 IRQ  -> 不接
 // 注意：GPIO15 上电瞬间必须为低电平（板载下拉电阻负责），否则 ESP8266 不进 boot。
 // ========================================
@@ -21,8 +21,8 @@
 #include <SPI.h>
 #include <MFRC522.h>
 
-#define RC522_SS_PIN   15     // D8
-#define RC522_RST_PIN  16     // D0
+#define RC522_SS_PIN   15                    // D8
+#define RC522_RST_PIN  MFRC522::UNUSED_PIN   // RST 硬件接 3.3V，只做软复位
 
 MFRC522 rc522(RC522_SS_PIN, RC522_RST_PIN);
 

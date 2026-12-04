@@ -1,6 +1,6 @@
 // ========================================
-// OpenStu v0.46 · 硬件端主固件
-// ESP8266 + RC522（或 PN532）+ LCD1602
+// OpenStu v0.47 · 硬件端主固件
+// ESP8266 + RC522（或 PN532）+ LCD1602（并口 4 位，不用 I2C 背板）
 // ========================================
 // 交互：只有刷卡。
 //
@@ -25,6 +25,19 @@
 #include "cardreader.h"
 #include "input.h"
 
+// ---- 串口已被 LCD 占用（D6 接 TX、D7 接 RX），Serial 全部改成空实现 ----
+// 只要不调用真正的 Serial.begin，UART 就不会把 GPIO1 抢回去，屏幕才能正常刷。
+struct NullSerialT {
+  void begin(unsigned long) {}
+  template <typename... A> void print(A... args) {}
+  template <typename... A> void println(A... args) {}
+  template <typename... A> void printf(const char* fmt, A... args) {}
+  int    available() { return 0; }
+  String readStringUntil(char c) { return String(); }
+};
+static NullSerialT NullSerial;
+#define Serial NullSerial
+
 // ---------- 服务器 ----------
 // 班级 ID / 密码不再写死：配网页里填，设备自己算 sha256(密码)
 // 服务器地址改由配网页决定（serverHost，默认 os-stu.netlify.app），见 input.h
@@ -45,7 +58,8 @@
 // 只读卡、只吐串口、只显示最近一张卡的 UID，供网页「硬件登记」把 UID 绑到学号。
 // 注意：GPIO0 在复位瞬间被采样，上电前就短接会让板子进 UART 下载模式；
 //       所以触发要在板子跑起来之后（3 秒窗口内）再拉低。
-#define CARD_MODE_PIN        0            // D3 = GPIO0，低电平进读卡模式
+// D3 已被 LCD 的 RS 占用，读卡登记模式的上电窗口取消：置 255 即关闭
+#define CARD_MODE_PIN        255
 #define CARD_MODE_WINDOW_MS  3000UL
 #define CARD_MODE_LED_PIN    2            // 板载 LED = D4/GPIO2，低电平点亮
 #define CARD_MODE_BLINK_MS   60UL         // 窗口内爆闪间隔
@@ -295,6 +309,7 @@ static bool connectWifi() {
 // 启动后 3 秒内轮询 D3/GPIO0，低电平即进入读卡模式
 // 板载 LED 在窗口内爆闪（亮-灭-亮-灭），窗口结束熄灭，提示"现在可以按了"
 static bool cardModeRequested() {
+  if (CARD_MODE_PIN == 255) return false;   // 窗口已关闭（D3 让给了 LCD RS）
   pinMode(CARD_MODE_PIN, INPUT_PULLUP);
   pinMode(CARD_MODE_LED_PIN, OUTPUT);
   uint32_t start     = millis();
