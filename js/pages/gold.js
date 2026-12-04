@@ -250,7 +250,7 @@ function showGoldTasks() {
 
 function showGoldHistory() {
     const studentId = window.currentUser.student_id;
-    const goldData = window.appData.gold[studentId] || { amount: 0, last_updated: window.utils.formatDate() };
+    const goldData = window.appData.gold[studentId] || { amount: 0, last_updated: window.utils.formatDateWithMs() };
     
     window.modal.show('金币历史', `
         <div style="padding: 20px;">
