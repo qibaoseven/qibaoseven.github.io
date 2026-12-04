@@ -1,5 +1,5 @@
 // ========================================
-// OpenStu v0.47 · 硬件端主固件
+// OpenStu v0.46 · 硬件端主固件
 // ESP8266 + RC522（或 PN532）+ LCD1602（并口 4 位，不用 I2C 背板）
 // ========================================
 // 交互：只有刷卡。
@@ -49,6 +49,7 @@ static NullSerialT NullSerial;
 #define REQUIRED_REFRESH_MS  (30UL * 60UL * 1000UL)
 #define REQUIRED_RETRY_MS    (60UL * 1000UL)
 #define STATUS_HOLD_MS       3000UL
+#define STA_IP_HOLD_MS       5000UL   // 开机连上 WiFi 后，把 IP 在屏上停 5 秒
 #define HTTP_TIMEOUT_MS      5000
 #define CARD_SUBJECT_MAX     16          // 学科数上限，超过只取前 16 科
 #define TIME_VALID_EPOCH     1600000000UL  // 2020-09 之后才算授时成功
@@ -433,6 +434,16 @@ void setup() {
     delay(2000);
     clearWifiConfig();
     ESP.restart();
+  }
+
+  // 连上了：把 STA 的 IP 在屏上亮 5 秒，方便找 /log 和配网页
+  {
+    char ipbuf[17];
+    IPAddress ip = WiFi.localIP();
+    snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+    lcdset("STA ok  http://", ipbuf);
+    Serial.printf("[net] ip shown on lcd: %s\n", ipbuf);
+    delay(STA_IP_HOLD_MS);
   }
 
   // 3) NTP 授时
