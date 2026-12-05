@@ -139,9 +139,9 @@ static void buildProgress(char* out, size_t cap) {
 
 static void showClock() {
   struct tm t;
-  char line1[16];
-  if (readLocalTime(&t)) strftime(line1, sizeof(line1), "%H:%M:%S", &t);
-  else                   snprintf(line1, sizeof(line1), "time sync..");
+  char line1[17];
+  if (readLocalTime(&t)) strftime(line1, sizeof(line1), debugMode ? "%H:%M:%S DBG" : "%H:%M:%S", &t);
+  else                   snprintf(line1, sizeof(line1), debugMode ? "nodbg clock" : "time sync..");
 
   char line2[17];
   buildProgress(line2, sizeof(line2));
@@ -272,7 +272,7 @@ static int postUpdate(const uint8_t* uid, uint8_t len, uint8_t subjectId, bool* 
 static void handleCard(const uint8_t* uid, uint8_t len) {
   struct tm t;
   if (!readLocalTime(&t))   { showMessage("time not set"); return; }
-  if (!inSubmitWindow(t))  { showMessage("time error");   return; }
+  if (!debugMode && !inSubmitWindow(t)) { showMessage("time error"); return; }
   if (requiredCount == 0)  { showMessage("not needed");   return; }
 
   // 逐科尝试：服务端用 changed 告诉我们这一科是不是今天第一次交
@@ -460,6 +460,9 @@ void setup() {
   }
 
   // 网页上点过"进 OTA"：带标记重启后直接进刷机模式，刷完自动回正常流程
+  debugMode = ensureFs() && LittleFS.exists(DEBUG_FLAG_FILE);
+  if (debugMode) Serial.println("[cfg] debug/backdoor mode ON");
+
   if (ensureFs() && LittleFS.exists(OTA_FLAG_FILE)) {
     otaRunMode();       // 不返回
   }

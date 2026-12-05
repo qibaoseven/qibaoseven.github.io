@@ -14,6 +14,8 @@
 #include "logbuf.h"
 
 #define OTA_FLAG_FILE "/ota.flag"
+#define DEBUG_FLAG_FILE "/dbg.on"      // 调试/后门模式开关落盘标记
+static bool debugMode = false;         // true = 刷卡不看提交时间窗口
 #define OTA_WINDOW_MS (10UL * 60UL * 1000UL)   // OTA 模式最多开 10 分钟
 
 static ESP8266WebServer webSrv(80);
@@ -35,7 +37,9 @@ static void webServeLog(bool withRefresh) {
   page.reserve(logLen + 220);
   page += F("<!doctype html><meta charset='utf-8'>");
   if (withRefresh) page += F("<meta http-equiv='refresh' content='3'>");
-  page += F("<title>OpenStu Log</title><body style='background:#111;color:#ddd'>"
+  page += F("<title>OpenStu Log</title><p>debug: <a href='/debug'>");
+  page += debugMode ? F("ON (跳过时间窗口)") : F("OFF");
+  page += F("</a></p><body style='background:#111;color:#ddd'>"
             "<pre style='font:13px/1.45 monospace;white-space:pre-wrap'>");
   page += logRing;
   page += F("</pre>");
@@ -49,6 +53,18 @@ static void webBegin() {
       "OpenStu OK\n/log        日志\n/reboot-ota 进 OTA\n");
   });
   webSrv.on("/log", HTTP_GET, []() { webServeLog(true); });
+  webSrv.on("/debug", HTTP_GET, []() {
+    debugMode = !debugMode;
+    if (debugMode) {
+      File f = LittleFS.open(DEBUG_FLAG_FILE, "w");
+      if (f) { f.print('1'); f.close(); }
+      logf("[dbg] backdoor ON\n");
+    } else {
+      LittleFS.remove(DEBUG_FLAG_FILE);
+      logf("[dbg] backdoor OFF\n");
+    }
+    webSrv.send(200, "text/plain; charset=utf-8", debugMode ? "debug ON" : "debug OFF");
+  });
   auto toOta = []() {
     webSrv.send_P(200, "text/plain; charset=utf-8", "rebooting to OTA mode");
     File f = LittleFS.open(OTA_FLAG_FILE, "w");
