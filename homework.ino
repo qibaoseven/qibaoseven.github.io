@@ -14,7 +14,8 @@
 // 时间：开机授时，之后每 10 分钟重授一次（RC 晶振漂移，不重同步会越走越偏）
 //
 // 配置：班级 ID 与班级密码在配网页里填（设备自己算 sha256），源码只留服务器地址。
-// 配网期间热点常开，可反复修改；保存后刷一次卡退出并锁定，再配需按 RST。
+// 配网：网页保存即自动重启，不需要刷卡确认。
+// 网页（正常模式）：/log 看日志、/reboot-ota 进 OTA；OTA 模式下 /update 上传固件。
 // ========================================
 #define CARD_READER_RC522
 
@@ -22,21 +23,33 @@
 #include <ESP8266HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <time.h>
-#include "cardreader.h"
-#include "input.h"
+#include "logbuf.h"
 
-// ---- 串口已被 LCD 占用（D6 接 TX、D7 接 RX），Serial 全部改成空实现 ----
+// ---- 串口已被 LCD 占用（D6 接 TX、D7 接 RX），Serial 全部改成"写进内存日志" ----
 // 只要不调用真正的 Serial.begin，UART 就不会把 GPIO1 抢回去，屏幕才能正常刷。
+// 打印的内容进 1.4KB 环形缓冲，网页 /log 能看到，等于把串口搬到网页上。
 struct NullSerialT {
   void begin(unsigned long) {}
-  template <typename... A> void print(A... args) {}
-  template <typename... A> void println(A... args) {}
-  template <typename... A> void printf(const char* fmt, A... args) {}
+  void printf(const char* fmt, ...) {
+    char b[160];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (n > 0) logAppend(b, (n < (int)sizeof(b)) ? (size_t)n : sizeof(b) - 1);
+  }
+  void println(const char* s) { logf("%s\n", s); }
+  void print(const char* s)   { logf("%s", s); }
+  template <typename... A> void print(A...) {}
+  template <typename... A> void println(A...) {}
   int    available() { return 0; }
   String readStringUntil(char c) { return String(); }
 };
 static NullSerialT NullSerial;
 #define Serial NullSerial
+
+#include "cardreader.h"
+#include "input.h"
+#include "ota_web.h"
 
 // ---------- 服务器 ----------
 // 班级 ID / 密码不再写死：配网页里填，设备自己算 sha256(密码)
@@ -446,6 +459,11 @@ void setup() {
     delay(STA_IP_HOLD_MS);
   }
 
+  // 网页上点过"进 OTA"：带标记重启后直接进刷机模式，刷完自动回正常流程
+  if (ensureFs() && LittleFS.exists(OTA_FLAG_FILE)) {
+    otaRunMode();       // 不返回
+  }
+
   // 3) NTP 授时
   lcdset("Time sync", "");
   ntpStart();
@@ -475,10 +493,14 @@ void setup() {
   lastFetchMs = millis();
   lastClockMs = 0;
   statusUntil = 0;
+
+  webBegin();           // /log 与 /reboot-ota 常驻
 }
 
 void loop() {
   uint32_t now = millis();
+
+  webLoop();            // 处理 /log、/reboot-ota
 
   // 定期重授时：RC 晶振会漂，必须持续校
   if (now - lastNtpMs >= NTP_RESYNC_MS) {
