@@ -1,7 +1,11 @@
 name: build-firmware
 
 # 硬件分支一有新提交就自动编译 + 发到 Release（tag: hw-latest，每次覆盖资产）
-# 一次出三个优化等级的固件，让用户自己挑：-Os（最小最稳）/ -O2 / -O3（代码更大）
+# 矩阵：两种 flash 布局 × 三个优化等级 = 6 个组合
+#   4M1M : 4MB flash / 1MB LittleFS，OTA 上限约 1,044,480 —— 三档全出
+#   1M64 : 1MB flash / 64KB LittleFS，上限 481,280       —— -Os 能塞下（≈481KB），
+#          -O2/-O3 实测 ≈500KB / ≈514KB，物理上放不下，因此标 optional：
+#          编不过不算失败、也不上传产物，只在日志里留证。
 on:
   push:
     branches: [arduino-hardware-code]
@@ -13,6 +17,18 @@ permissions:
 jobs:
   firmware:
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { eesz: 1M64, tag: 1M64, opt: os, optional: false }
+          - { eesz: 1M64, tag: 1M64, opt: o2, optional: true }
+          - { eesz: 1M64, tag: 1M64, opt: o3, optional: true }
+          - { eesz: 4M1M, tag: 4M1M, opt: os, optional: false }
+          - { eesz: 4M1M, tag: 4M1M, opt: o2, optional: false }
+          - { eesz: 4M1M, tag: 4M1M, opt: o3, optional: false }
+    name: ${{ matrix.tag }} -${{ matrix.opt }}
     steps:
       - uses: actions/checkout@v4
 
@@ -37,37 +53,65 @@ jobs:
           mkdir -p build/homework
           cp *.ino *.h *.cpp build/homework/
 
-      - name: 编译 -Os（默认，体积最小）
+      - name: 编译 ${{ matrix.tag }} -${{ matrix.opt }}
         run: |
-          arduino-cli compile --fqbn esp8266:esp8266:generic:eesz=1M64 \
-            --output-dir out-os build/homework | tee log-os.txt
-          cp out-os/homework.ino.bin openstu-v0.46-1M64-os.bin
+          FLAGS=""
+          if [ "${{ matrix.opt }}" != "os" ]; then
+            FLAGS="--build-property compiler.c.extra_flags=-${{ matrix.opt }} --build-property compiler.cpp.extra_flags=-${{ matrix.opt }}"
+          fi
+          set +e
+          arduino-cli compile --fqbn esp8266:esp8266:generic:eesz=${{ matrix.eesz }} $FLAGS \
+            --output-dir out build/homework 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          if [ $rc -ne 0 ]; then
+            echo "::warning::编译失败（rc=$rc）。上限：1M64=481,280 / 4M1M=1,044,480"
+            grep -iE "Sketch uses|Global variables|overflow|too big" build.log || true
+            exit $rc
+          fi
+          cp out/homework.ino.bin openstu-v0.46-${{ matrix.tag }}-${{ matrix.opt }}.bin
+          grep -E "Sketch uses|Global variables" build.log || true
+          ls -l openstu-v0.46-${{ matrix.tag }}-${{ matrix.opt }}.bin
 
-      - name: 编译 -O2
-        run: |
-          arduino-cli compile --fqbn esp8266:esp8266:generic:eesz=1M64 \
-            --build-property "compiler.c.extra_flags=-O2" \
-            --build-property "compiler.cpp.extra_flags=-O2" \
-            --output-dir out-o2 build/homework | tee log-o2.txt
-          cp out-o2/homework.ino.bin openstu-v0.46-1M64-o2.bin
+      - name: 上传产物
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fw-${{ matrix.tag }}-${{ matrix.opt }}
+          path: openstu-v0.46-${{ matrix.tag }}-${{ matrix.opt }}.bin
+          if-no-files-found: warn
+          retention-days: 14
 
-      - name: 编译 -O3
-        run: |
-          arduino-cli compile --fqbn esp8266:esp8266:generic:eesz=1M64 \
-            --build-property "compiler.c.extra_flags=-O3" \
-            --build-property "compiler.cpp.extra_flags=-O3" \
-            --output-dir out-o3 build/homework | tee log-o3.txt
-          cp out-o3/homework.ino.bin openstu-v0.46-1M64-o3.bin
+  release:
+    needs: firmware
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 收齐所有产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: fw-*
+          merge-multiple: true
 
-      - name: 三个版本的体积
+      - name: 体积汇总
         run: |
-          ls -lh openstu-v0.46-1M64-*.bin
-          for v in os o2 o3; do
-            echo "### -$v" >> body.md
-            grep -E "Code in flash|IRAM_ATTR" log-$v.txt >> body.md || true
-            echo "" >> body.md
+          {
+            echo "## 固件体积"
+            echo ""
+            echo "| 布局 | 优化 | 字节 |"
+            echo "| --- | --- | --- |"
+          } > body.md
+          for f in dist/openstu-v0.46-*.bin; do
+            [ -e "$f" ] || continue
+            b=$(basename "$f" .bin); b=${b#openstu-v0.46-}
+            echo "| ${b%-*} | -${b##*-} | $(stat -c%s "$f") |" >> body.md
           done
+          {
+            echo ""
+            echo "1M64 的 -O2/-O3 超过 1MB flash 的上限（481,280 B），矩阵中标为 optional，不产出文件。"
+          } >> body.md
           cat body.md
+          ls -l dist || true
 
       - name: 发布到 Release
         uses: softprops/action-gh-release@v2
@@ -76,7 +120,4 @@ jobs:
           name: 固件 · arduino-hardware-code
           prerelease: true
           body_path: body.md
-          files: |
-            openstu-v0.46-1M64-os.bin
-            openstu-v0.46-1M64-o2.bin
-            openstu-v0.46-1M64-o3.bin
+          files: dist/openstu-v0.46-*.bin

@@ -8,6 +8,7 @@
 #include <LittleFS.h>
 #include "screen.h"
 #include "sha256.h"
+#include "webui.h"
 
 // ========================================
 // 配网 + 班级配置（无按键版）
@@ -222,46 +223,56 @@ static String escapeHtml(const String& in) {
 
 static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OpenStu 配置</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenStu 配网</title>
+<link rel="stylesheet" href="/style.css">
 </head>
-<body style="font-family:-apple-system,'PingFang SC',sans-serif;max-width:480px;margin:24px auto;padding:0 16px;">
-  <h2>OpenStu 配置</h2>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div class="logo">OS</div>
+    <div>
+      <h1>OpenStu 刷卡终端</h1>
+      <div class="sub">配网 · 首次设置或重新配置</div>
+    </div>
+  </div>
+
+  <div class="note">当前热点 <b>OpenStu-Config</b> · 本页地址 <b>192.168.4.1</b></div>
+
   <form method="POST" action="/save">
-    <h3>WiFi</h3>
-    WiFi 名称：<input type="text" name="ssid" maxlength="32" value="%SSID%" required
-      style="width:100%;padding:8px;margin:4px 0 12px;"><br>
-    WiFi 密码：<input type="password" name="pwd" maxlength="63" placeholder="留空 = 保持原密码"
-      style="width:100%;padding:8px;margin:4px 0 16px;"><br>
+    <section class="card">
+      <h2>01 · WiFi</h2>
+      <label>WiFi 名称</label>
+      <input name="ssid" maxlength="32" value="%SSID%" required placeholder="七宝的家">
+      <label>WiFi 密码</label>
+      <input type="password" name="pwd" maxlength="63" placeholder="留空 = 保持原密码">
+    </section>
 
-    <h3>服务器</h3>
-    服务器地址：<input type="text" name="server_host" maxlength="62" value="%SERVER%"
-      placeholder="os-stu.netlify.app" required
-      style="width:100%;padding:8px;margin:4px 0 6px;"><br>
-    <span style="color:#888;font-size:13px;">填你实际部署的域名（可粘完整 https:// 地址，会自动去掉协议头）；不要带 /api。</span>
-    <br><br>
+    <section class="card">
+      <h2>02 · 服务器</h2>
+      <label>服务器地址</label>
+      <input name="server_host" maxlength="62" value="%SERVER%" required placeholder="os-stu.netlify.app">
+      <p class="hint">填实际部署的域名，可整段粘 <code>https://…</code>，会自动去掉协议头；<b>不要带 /api</b>。</p>
+    </section>
 
-    <h3>班级</h3>
-    班级 ID：<input type="text" name="class_id" maxlength="39" value="%CLASSID%"
-      placeholder="class_1780399937423" required
-      style="width:100%;padding:8px;margin:4px 0 12px;"><br>
-    班级密码：<input type="password" name="class_pwd" maxlength="39" placeholder="留空 = 保持原密码"
-      style="width:100%;padding:8px;margin:4px 0 16px;"><br>
+    <section class="card">
+      <h2>03 · 班级</h2>
+      <label>班级 ID</label>
+      <input name="class_id" maxlength="39" value="%CLASSID%" required placeholder="class_1781508340702">
+      <label>班级密码</label>
+      <input type="password" name="class_pwd" maxlength="39" placeholder="留空 = 保持原密码">
+      <p class="hint">ID 在网页端班级页可见；密码哈希由这块板子自己算，不用手填。</p>
+    </section>
 
-    <input type="submit" value="保存（可反复修改）" style="width:100%;padding:12px;font-size:16px;">
+    <button type="submit">保存配置</button>
+    <p class="hint" style="text-align:center">保存只写盘，可以反复改；随时<b>刷一次卡</b>就进入系统</p>
   </form>
-  <p style="color:#c00;font-size:14px;line-height:1.6;">
-    保存后设备会<b>自动重启</b>并开始工作，不需要刷卡；要重配随时可以进行。
-  </p>
-  <p style="color:#888;font-size:13px;line-height:1.6;">
-    服务器地址：官方是 <code>os-stu.netlify.app</code>；自己部署的就填自己的域名（如 <code>ostu.kdnd.fr</code>），
-    本地部署填 <code>192.168.x.x:端口</code>。<br>
-    班级 ID 在网页端地址栏里能看到（形如 <code>class_1780399937423</code>）。<br>
-    密码哈希由设备自己计算，不需要手动填 sha256。
-  </p>
+
+  <div class="foot">OpenStu · ESP8266 刷卡终端</div>
+</div>
 </body>
 </html>
 )rawliteral";
@@ -292,6 +303,8 @@ bool getWifi() {
 
   bool saved    = false;                 // 本次配网有没有成功保存过
   bool wantExit = false;                 // 保存成功 → 本轮回合结束，重启进正常流程
+
+  server.on("/style.css", HTTP_GET, [&server]() { webServeCss(server); });
 
   server.on("/", HTTP_GET, [&server]() {
     String page = FPSTR(PAGE_HTML);

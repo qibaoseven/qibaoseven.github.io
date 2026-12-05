@@ -49,6 +49,11 @@ static NullSerialT NullSerial;
 
 #include "cardreader.h"
 #include "input.h"
+
+// 这两项要提前声明：网页状态页在 ota_web.h 里要用
+static int doneItems  = 0;
+static int totalItems = 0;
+
 #include "ota_web.h"
 
 // ---------- 服务器 ----------
@@ -80,8 +85,6 @@ static NullSerialT NullSerial;
 
 static uint8_t  requiredList[CARD_SUBJECT_MAX];
 static int      requiredCount = 0;
-static int      totalItems    = 0;        // = 学生数 × 应交科目数
-static int      doneItems     = 0;        // 已完成条数
 static uint32_t statusUntil   = 0;        // 0 = 显示时钟
 static uint32_t lastClockMs   = 0;
 static uint32_t lastNtpMs     = 0;
@@ -429,8 +432,13 @@ void setup() {
     ESP.restart();
   }
 
-  // 2) 配网：WiFi 或班级配置任一缺失，就开 AP 一次性补齐
-  if (!loadWifiConfig() || !loadServerConfig() || !loadClassConfig()) {
+  // 2) 配网：网页点过"重新配网"就强制进 AP；否则配置任一缺失也进 AP
+  bool forceConfig = ensureFs() && LittleFS.exists(CONFIG_FLAG_FILE);
+  if (forceConfig) {
+    LittleFS.remove(CONFIG_FLAG_FILE);      // 一次性，进一次就清
+    Serial.println("[cfg] force config mode by web request");
+  }
+  if (forceConfig || !loadWifiConfig() || !loadServerConfig() || !loadClassConfig()) {
     lcdset("Config AP mode", "wifi + class");
     Serial.println("[cfg] missing wifi or class config, entering AP");
     if (!getWifi()) {
