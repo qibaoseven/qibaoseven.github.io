@@ -46,14 +46,26 @@ static void webServeLog(bool withRefresh) {
   webSrv.send(200, "text/html; charset=utf-8", page);
 }
 
+// 正常模式首页：所有会改状态的入口都用 POST 按钮，避免浏览器预取/恢复标签页误触发
+static const char INDEX_PAGE[] PROGMEM =
+  "<!doctype html><meta charset='utf-8'><title>OpenStu</title>"
+  "<body style='font-family:sans-serif;padding:18px;max-width:520px'>"
+  "<h3>OpenStu 刷卡终端</h3>"
+  "<form method='POST' action='/reboot-ota' style='margin:14px 0'>"
+  "<button style='padding:10px 16px'>进入 OTA 刷机模式</button></form>"
+  "<form method='POST' action='/debug' style='margin:14px 0'>"
+  "<button style='padding:10px 16px'>切换后门模式（跳过时间窗口）</button></form>"
+  "<p><a href='/log'>查看日志</a></p></body>";
+
 // ---- 正常模式：常驻小服务器 ----
 static void webBegin() {
-  webSrv.on("/", HTTP_GET, []() {
-    webSrv.send_P(200, "text/plain; charset=utf-8",
-      "OpenStu OK\n/log        日志\n/reboot-ota 进 OTA\n");
-  });
+  webSrv.on("/", HTTP_GET, []() { webSrv.send_P(200, "text/html", INDEX_PAGE); });
   webSrv.on("/log", HTTP_GET, []() { webServeLog(true); });
   webSrv.on("/debug", HTTP_GET, []() {
+    webSrv.send(200, "text/plain; charset=utf-8",
+      debugMode ? "debug ON (POST /debug 关闭)" : "debug OFF (POST /debug 开启)");
+  });
+  webSrv.on("/debug", HTTP_POST, []() {
     debugMode = !debugMode;
     if (debugMode) {
       File f = LittleFS.open(DEBUG_FLAG_FILE, "w");
@@ -72,8 +84,7 @@ static void webBegin() {
     delay(400);
     ESP.restart();
   };
-  webSrv.on("/reboot-ota", HTTP_POST, toOta);
-  webSrv.on("/reboot-ota", HTTP_GET,  toOta);
+  webSrv.on("/reboot-ota", HTTP_POST, toOta);   // 只认 POST：GET 不触发重启
   webSrv.onNotFound([]() {
     webSrv.send_P(404, "text/plain; charset=utf-8", "not found\n");
   });
@@ -122,6 +133,7 @@ static void otaUploadData() {
 
 // 不返回：要么刷完重启，要么超时重启
 static void otaRunMode() {
+  LittleFS.remove(OTA_FLAG_FILE);      // 一次性标记：进来就清掉，断电/重启不会反复进 OTA
   logf("[ota] enter ota mode\n");
   lcdset("OTA mode", "wifi...");
 

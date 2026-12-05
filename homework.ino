@@ -463,9 +463,9 @@ void setup() {
   debugMode = ensureFs() && LittleFS.exists(DEBUG_FLAG_FILE);
   if (debugMode) Serial.println("[cfg] debug/backdoor mode ON");
 
-  if (ensureFs() && LittleFS.exists(OTA_FLAG_FILE)) {
-    otaRunMode();       // 不返回
-  }
+  bool otaFlag = ensureFs() && LittleFS.exists(OTA_FLAG_FILE);
+  Serial.printf("[boot] ota flag=%d\n", (int)otaFlag);
+  if (otaFlag) otaRunMode();       // 不返回
 
   // 3) NTP 授时
   lcdset("Time sync", "");
