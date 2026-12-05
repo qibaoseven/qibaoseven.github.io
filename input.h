@@ -344,12 +344,9 @@ bool getWifi() {
     server.send_P(200, "text/html; charset=utf-8",
       saved
         ? "<meta charset='utf-8'><h3>已保存。</h3>"
-          "<p>设备将在 1 秒后自动重启并开始工作，不需要再刷卡。"
-          "如果重启后又回到这个页面，说明 WiFi 连不上或配置被服务器拒绝，"
-          "重新填一遍即可。</p>"
+          "<p>可以继续修改并再次保存；<b>随时刷一次卡</b>就进入系统，"
+          "不管之前保存过几次（一次没保存也可以刷出去）。</p><a href='/'>返回</a>"
         : "<meta charset='utf-8'><h3>写入失败（存储异常），请重试。</h3>");
-
-    if (saved) wantExit = true;          // 保存成功就退出，不再等刷卡
   });
 
   server.onNotFound([&server]() {
@@ -359,14 +356,23 @@ bool getWifi() {
 
   server.begin();
 
-  // 保存成功就退出；网页在退出前仍然可以反复改并再次保存
+  // 配网期间网页随便改、随便存；任何时候刷一次卡就进系统
+  // （用最近一次保存的配置；一次没存就刷卡会直接重启，配置缺了下次开机还会回这里）
+  uint8_t  uid[CARD_UID_MAX];
+  uint32_t lastPoll = 0;
   while (true) {
     server.handleClient();
 
-    if (wantExit) {
-      lcdset("Saved", "restarting");
-      Serial.println("[ap] config saved, leaving config mode");
-      break;
+    if (millis() - lastPoll >= AP_CARD_POLL_MS) {
+      lastPoll = millis();
+      int n = cardPoll(uid, CARD_UID_MAX);
+      if (n > 0) {
+        char hex[3 * CARD_UID_MAX + 1];
+        uidToHex(uid, (uint8_t)n, hex);
+        Serial.printf("[ap] card=%s, leave config\n", hex);
+        lcdset("Card seen", "booting");
+        break;                       // 刷卡即走，不检查是否保存过
+      }
     }
 
     delay(2);
