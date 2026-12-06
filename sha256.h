@@ -93,7 +93,7 @@ static void sha256_hex(const char* text, char* out) {
   sha256_block(st, tail);
 
   for (int i = 0; i < 8; ++i) {
-    snprintf(out + i * 8, 9, "%08x", st[i]);
+    xfmt(out + i * 8, 9, "%08x", st[i]);
   }
   out[64] = '\0';
 }

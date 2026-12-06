@@ -37,8 +37,8 @@ static String pageHead(const char* sub) {
 static String fmtUptime() {
   uint32_t s = millis() / 1000UL;
   char b[28];
-  if (s >= 3600UL) snprintf(b, sizeof(b), "%lu 小时 %lu 分", (unsigned long)(s / 3600UL), (unsigned long)((s % 3600UL) / 60UL));
-  else             snprintf(b, sizeof(b), "%lu 分 %lu 秒", (unsigned long)(s / 60UL), (unsigned long)(s % 60UL));
+  if (s >= 3600UL) xfmt(b, sizeof(b), "%lu 小时 %lu 分", (unsigned long)(s / 3600UL), (unsigned long)((s % 3600UL) / 60UL));
+  else             xfmt(b, sizeof(b), "%lu 分 %lu 秒", (unsigned long)(s / 60UL), (unsigned long)(s % 60UL));
   return String(b);
 }
 
@@ -46,7 +46,7 @@ static String fmtUptime() {
 static String buildIndexPage() {
   IPAddress ip = WiFi.localIP();
   char ipbuf[17];
-  snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+  xfmt(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
 
   String p = pageHead("运行中 · ESP8266 刷卡终端");
 
@@ -203,10 +203,10 @@ static void otaLcdProgress() {
     uint32_t totK = (otaTotal + 512UL) / 1024UL;
     uint32_t pct  = (uint32_t)(((uint64_t)otaGot * 100ULL) / otaTotal);
     if (pct > 100) pct = 100;
-    snprintf(l2, sizeof(l2), "%luK/%luK %lu%%",
+    xfmt(l2, sizeof(l2), "%luK/%luK %lu%%",
              (unsigned long)gotK, (unsigned long)totK, (unsigned long)pct);
   } else {
-    snprintf(l2, sizeof(l2), "%luK", (unsigned long)gotK);
+    xfmt(l2, sizeof(l2), "%luK", (unsigned long)gotK);
   }
   lcdset("OTA writing", l2);
 }
@@ -226,7 +226,7 @@ static void otaUploadDone() {
       F("<div class='note'>固件没有写入。检查文件是不是 .bin、体积是否超过分区上限。</div>"
         "<div class='foot'><a class='link' href='/'>重试</a></div></div></body></html>"));
     char lb[17];
-    snprintf(lb, sizeof(lb), "%luK only", (unsigned long)((otaGot + 512UL) / 1024UL));
+    xfmt(lb, sizeof(lb), "%luK only", (unsigned long)((otaGot + 512UL) / 1024UL));
     lcdset("OTA failed", lb);
   }
 }
@@ -254,7 +254,7 @@ static void otaUploadData() {
   } else if (up.status == UPLOAD_FILE_END) {
     if (otaWriting) {
       otaWriting = Update.end(true);
-      if (otaWriting) { char lt[17]; snprintf(lt, sizeof(lt), "%luK ok", (unsigned long)((otaGot + 512UL) / 1024UL)); lcdset("OTA done", lt); }
+      if (otaWriting) { char lt[17]; xfmt(lt, sizeof(lt), "%luK ok", (unsigned long)((otaGot + 512UL) / 1024UL)); lcdset("OTA done", lt); }
       logf("[ota] end %lu bytes %s\n", (unsigned long)up.totalSize, otaWriting ? "ok" : "fail");
     }
   }
@@ -276,7 +276,7 @@ static void otaRunMode() {
   char ipbuf[17];
   if (WiFi.status() == WL_CONNECTED) {
     IPAddress a = WiFi.localIP();
-    snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+    xfmt(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
     logf("[ota] http://%s/\n", ipbuf);
   } else {
     strcpy(ipbuf, "no wifi");

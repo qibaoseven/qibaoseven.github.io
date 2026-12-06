@@ -33,7 +33,7 @@ struct NullSerialT {
   void printf(const char* fmt, ...) {
     char b[160];
     va_list ap; va_start(ap, fmt);
-    int n = vsnprintf(b, sizeof(b), fmt, ap);
+    int n = xfmtv(b, sizeof(b), fmt, ap);
     va_end(ap);
     if (n > 0) logAppend(b, (n < (int)sizeof(b)) ? (size_t)n : sizeof(b) - 1);
   }
@@ -120,8 +120,8 @@ static bool inSubmitWindow(const struct tm& t) {
 
 static void todayString(char* out, size_t cap) {
   struct tm t;
-  if (!readLocalTime(&t)) { snprintf(out, cap, "1970-01-01"); return; }
-  strftime(out, cap, "%Y-%m-%d", &t);
+  if (!readLocalTime(&t)) { xfmt(out, cap, "1970-01-01"); return; }
+  xfmt(out, cap, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
 }
 
 // ========================================
@@ -129,22 +129,29 @@ static void todayString(char* out, size_t cap) {
 // ========================================
 static void buildProgress(char* out, size_t cap) {
   char left[12];
-  snprintf(left, sizeof(left), "%d/%d", doneItems, totalItems);
+  xfmt(left, sizeof(left), "%d/%d", doneItems, totalItems);
 
   int pct = totalItems > 0 ? (int)(((long)doneItems * 100L) / totalItems) : 0;
   char right[8];
-  snprintf(right, sizeof(right), "%d%%", pct);
+  xfmt(right, sizeof(right), "%d%%", pct);
 
   int pad = LCD_COLS - (int)strlen(left) - (int)strlen(right);
   if (pad < 1) pad = 1;
-  snprintf(out, cap, "%s%*s%s", left, pad, "", right);
+  if (pad > 16) pad = 16;
+  char sp[17];
+  memset(sp, ' ', pad); sp[pad] = '\0';
+  xfmt(out, cap, "%s%s%s", left, sp, right);
 }
 
 static void showClock() {
   struct tm t;
   char line1[17];
-  if (readLocalTime(&t)) strftime(line1, sizeof(line1), debugMode ? "%H:%M:%S DBG" : "%H:%M:%S", &t);
-  else                   snprintf(line1, sizeof(line1), debugMode ? "nodbg clock" : "time sync..");
+  if (readLocalTime(&t)) {
+    if (debugMode) xfmt(line1, sizeof(line1), "%02d:%02d:%02d DBG", t.tm_hour, t.tm_min, t.tm_sec);
+    else           xfmt(line1, sizeof(line1), "%02d:%02d:%02d",      t.tm_hour, t.tm_min, t.tm_sec);
+  } else {
+    xfmt(line1, sizeof(line1), debugMode ? "nodbg clock" : "time sync..");
+  }
 
   char line2[17];
   buildProgress(line2, sizeof(line2));
@@ -169,7 +176,7 @@ static int fetchRequired() {
   todayString(date, sizeof(date));
 
   char url[192];
-  snprintf(url, sizeof(url),
+  xfmt(url, sizeof(url),
            "https://%s/api/class/%s/homework/required?date=%s",
            serverHost, classId, date);
 
@@ -240,12 +247,12 @@ static int postUpdate(const uint8_t* uid, uint8_t len, uint8_t subjectId, bool* 
   todayString(date, sizeof(date));
 
   char body[96];
-  snprintf(body, sizeof(body),
+  xfmt(body, sizeof(body),
            "{\"uid\":%s,\"target_date\":\"%s\",\"subject_id\":%u}",
            uidJson, date, subjectId);
 
   char url[160];
-  snprintf(url, sizeof(url), "https://%s/api/class/%s/homework/update", serverHost, classId);
+  xfmt(url, sizeof(url), "https://%s/api/class/%s/homework/update", serverHost, classId);
 
   WiFiClientSecure client;
   client.setInsecure();
@@ -353,7 +360,7 @@ static void uidToCompact(const uint8_t* uid, uint8_t len, char* out) {
   out[0] = '\0';
   for (uint8_t i = 0; i < len; ++i) {
     char b[3];
-    snprintf(b, sizeof(b), "%02X", uid[i]);
+    xfmt(b, sizeof(b), "%02X", uid[i]);
     strcat(out, b);
   }
 }
@@ -461,7 +468,7 @@ void setup() {
   {
     char ipbuf[17];
     IPAddress ip = WiFi.localIP();
-    snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+    xfmt(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
     lcdset("STA ok  http://", ipbuf);
     Serial.printf("[net] ip shown on lcd: %s\n", ipbuf);
     delay(STA_IP_HOLD_MS);

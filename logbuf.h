@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include "fmt.h"
 
 #define LOGRING_SZ 1400
 
@@ -36,7 +37,7 @@ static void logf(const char* fmt, ...) {
   char buf[128];
   va_list ap;
   va_start(ap, fmt);
-  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  int n = xfmtv(buf, sizeof(buf), fmt, ap);
   va_end(ap);
   if (n > 0) logAppend(buf, (n < (int)sizeof(buf)) ? (size_t)n : sizeof(buf) - 1);
 }

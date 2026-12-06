@@ -2,6 +2,7 @@
 #define OPENSTU_CARDREADER_H
 
 #include <Arduino.h>
+#include "fmt.h"
 #include <string.h>
 
 // ========================================
@@ -52,7 +53,7 @@ static inline void uidToHex(const uint8_t* uid, uint8_t len, char* out) {
   for (uint8_t i = 0; i < len; ++i) {
     if (i) strcat(out, ":");
     char b[4];
-    snprintf(b, sizeof(b), "%02X", uid[i]);
+    xfmt(b, sizeof(b), "%02X", uid[i]);
     strcat(out, b);
   }
 }
@@ -65,7 +66,7 @@ static inline void uidToJson(const uint8_t* uid, uint8_t len, char* out) {
   for (uint8_t i = 0; i < len; ++i) {
     if (i) strcat(out, ",");
     char b[6];
-    snprintf(b, sizeof(b), "%u", uid[i]);
+    xfmt(b, sizeof(b), "%u", uid[i]);
     strcat(out, b);
   }
   strcat(out, "]");
