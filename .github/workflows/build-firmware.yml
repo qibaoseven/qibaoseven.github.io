@@ -55,12 +55,20 @@ jobs:
 
       - name: 编译 ${{ matrix.tag }} -${{ matrix.opt }}
         run: |
-          FLAGS=""
-          if [ "${{ matrix.opt }}" != "os" ]; then
-            FLAGS="--build-property compiler.c.extra_flags=-${{ matrix.opt }} --build-property compiler.cpp.extra_flags=-${{ matrix.opt }}"
+          # 1M64 版用精简网页（-DMINI_UI），把空间留给作业逻辑；4M1M 保持精致界面
+          EXTRA=""
+          if [ "${{ matrix.tag }}" = "1M64" ]; then EXTRA="-DMINI_UI"; fi
+          OPT=""
+          if [ "${{ matrix.opt }}" = "o2" ]; then OPT="-O2"; fi
+          if [ "${{ matrix.opt }}" = "o3" ]; then OPT="-O3"; fi
+          ARGS=""
+          if [ -n "$OPT$EXTRA" ]; then
+            ARGS="--build-property compiler.c.extra_flags=$OPT --build-property compiler.cpp.extra_flags=$OPT $EXTRA"
           fi
+          set --
+          for a in $ARGS; do set -- "$@" "$a"; done
           set +e
-          arduino-cli compile --fqbn esp8266:esp8266:generic:eesz=${{ matrix.eesz }} $FLAGS \
+          arduino-cli compile --fqbn esp8266:esp8266:generic:eesz=${{ matrix.eesz }} "$@" \
             --output-dir out build/homework 2>&1 | tee build.log
           rc=${PIPESTATUS[0]}
           if [ $rc -ne 0 ]; then

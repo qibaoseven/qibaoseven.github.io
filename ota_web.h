@@ -25,6 +25,15 @@ static bool               debugMode = false;   // true = 刷卡不看提交时�
 
 // 页面公共头（logo + 标题 + 副标题）
 static String pageHead(const char* sub) {
+#ifdef MINI_UI
+  String h = F("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+               "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+               "<link rel='stylesheet' href='/style.css'><title>OpenStu</title></head><body>"
+               "<h1>OpenStu 刷卡终端</h1><div class='sub'>");
+  h += sub;
+  h += F("</div>");
+  return h;
+#else
   String h = F("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                "<link rel='stylesheet' href='/style.css'><title>OpenStu</title></head><body><div class='wrap'>"
@@ -32,6 +41,7 @@ static String pageHead(const char* sub) {
   h += sub;
   h += F("</div></div></div>");
   return h;
+#endif
 }
 
 static String fmtUptime() {
@@ -102,7 +112,30 @@ static void webServeLog(bool withRefresh) {
   webSrv.send(200, "text/html; charset=utf-8", p);
 }
 
-// ---- OTA 上传页 ----
+// ---- OTA 上传页（精简版：1M64）----
+#ifdef MINI_UI
+static const char OTA_PAGE[] PROGMEM = R"html(<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenStu OTA</title>
+<link rel="stylesheet" href="/style.css"></head><body>
+<h1>OTA 刷机</h1>
+<p class="note">选 homework.ino.bin 上传，本模式最多 10 分钟，过程中不要断电。</p>
+<form id="up" method="POST" action="/update" enctype="multipart/form-data">
+<input id="f" type="file" name="f" accept=".bin">
+<p id="pg" class="prog">等待选择文件</p>
+<button id="go" type="submit">上传并刷写</button></form>
+<script>
+var f=document.getElementById('f'),pg=document.getElementById('pg'),go=document.getElementById('go');
+document.getElementById('up').onsubmit=function(e){e.preventDefault();if(!f.files.length){pg.textContent='先选 .bin 文件';return;}
+var fd=new FormData(),x=new XMLHttpRequest();fd.append('f',f.files[0]);go.disabled=1;
+x.upload.onprogress=function(v){var t=v.total||v.loaded;pg.textContent=Math.round(v.loaded/1024)+'K / '+Math.round(t/1024)+'K · '+(t?Math.floor(v.loaded*100/t):0)+'%';};
+x.onload=function(){document.open();document.write(x.responseText);document.close();};
+x.onerror=function(){pg.textContent='上传失败，重试';go.disabled=0;};
+x.open('POST','/update',true);x.send(fd);};
+</script>
+<p class="foot"><a class="link" href="/log">日志</a> · 校验失败不会写入</p>
+</body></html>)html";
+#else
+// ---- OTA 上传页（完整版）----
 static const char OTA_PAGE[] PROGMEM = R"html(
 <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -142,6 +175,7 @@ document.getElementById('up').onsubmit=function(e){
 <div class="foot"><a class="link" href="/log">查看日志</a> · 校验失败不会写入</div>
 </div></body></html>
 )html";
+#endif
 
 // ---- 正常模式 ----
 static void webBegin() {

@@ -221,6 +221,25 @@ static String escapeHtml(const String& in) {
   return out;
 }
 
+#ifdef MINI_UI
+// ---- 精简版配置页（1M64）：只有输入框和保存按钮 ----
+static const char PAGE_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenStu 配网</title>
+<link rel="stylesheet" href="/style.css"></head><body>
+<h1>OpenStu 配网</h1>
+<p class="note">热点 OpenStu-Config · 地址 192.168.4.1 · 保存只写盘，刷一次卡进系统</p>
+<form method="POST" action="/save">
+<label>WiFi 名称</label><input name="ssid" maxlength="32" value="%SSID%" required>
+<label>WiFi 密码</label><input type="password" name="pwd" maxlength="63" placeholder="留空=不改">
+<label>服务器</label><input name="server_host" maxlength="62" value="%SERVER%" required placeholder="os-stu.netlify.app">
+<p class="hint">填域名，可整段粘 https://…，不要带 /api</p>
+<label>班级 ID</label><input name="class_id" maxlength="39" value="%CLASSID%" required placeholder="class_1781508340702">
+<label>班级密码</label><input type="password" name="class_pwd" maxlength="39" placeholder="留空=不改">
+<button type="submit">保存配置</button>
+</form>
+<p class="foot">OpenStu · ESP8266</p>
+</body></html>)rawliteral";
+#else
 static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -276,6 +295,7 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 </body>
 </html>
 )rawliteral";
+#endif
 
 // ----------------------------------------
 // 开 AP 配网：保存成功即自动重启，不再要求刷一次卡确认

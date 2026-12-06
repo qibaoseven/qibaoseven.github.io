@@ -7,6 +7,23 @@
 #include <Arduino.h>
 #include <ESP8266WebServer.h>
 
+#ifdef MINI_UI
+// ---- 精简外观：1M64 版用，只保留能用得上的基础样式 ----
+static const char WEB_CSS[] PROGMEM =
+"body{margin:0;padding:16px;font:15px/1.6 -apple-system,sans-serif;color:#222;background:#fff}"
+"h1{font-size:19px;margin:0 0 4px}h2{font-size:14px;margin:16px 0 6px;color:#555}"
+"label{display:block;margin:10px 0 4px;font-size:13px;color:#555}"
+"input{width:100%;box-sizing:border-box;padding:10px;font-size:15px;border:1px solid #bbb;border-radius:6px}"
+"button{width:100%;box-sizing:border-box;padding:13px;margin-top:16px;font-size:16px;border:0;border-radius:6px;background:#f0f0f0}"
+"button:disabled{opacity:.5}.btn2{background:#e2e2e2}"
+".row{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee;font-size:14px}"
+".row .k{color:#666}.row .v{font-weight:600;text-align:right;word-break:break-all}"
+".prog{font:600 13px monospace;margin-top:10px;padding:8px;background:#f5f5f5;border-radius:6px;text-align:center}"
+".hint,.note,.foot,.sub{font-size:12px;color:#666;margin:6px 0}"
+".pill{padding:2px 8px;border-radius:10px;background:#eee;font-size:12px}"
+".link{color:#06c}"
+"pre{font:12px monospace;white-space:pre-wrap;word-break:break-all;background:#f7f7f7;padding:8px;max-height:60vh;overflow:auto}";
+#else
 static const char WEB_CSS[] PROGMEM = R"css(
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:#0d1014;color:#e9ecf2;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
@@ -49,7 +66,8 @@ button:active{transform:translateY(1px)}
 pre.log{margin:14px 0 0;padding:14px;border-radius:14px;background:#0b0e12;border:1px solid #1f2530;
 font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#c9d2e0;white-space:pre-wrap;word-break:break-all;max-height:62vh;overflow:auto}
 .foot{color:#6d7484;font-size:11.5px;text-align:center;margin-top:18px}
-)css";
+ )css";
+#endif
 
 static inline void webServeCss(ESP8266WebServer& srv) {
   srv.send_P(200, "text/css; charset=utf-8", WEB_CSS);
