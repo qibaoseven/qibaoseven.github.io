@@ -110,13 +110,35 @@ static const char OTA_PAGE[] PROGMEM = R"html(
 <div class="head"><div class="logo">OS</div><div><h1>OpenStu 刷卡终端</h1>
 <div class="sub">OTA 刷机模式</div></div></div>
 <div class="note">选 <b>homework.ino.bin</b> 上传，写完后设备自动重启。本模式最多开 10 分钟。</div>
-<form method="POST" action="/update" enctype="multipart/form-data">
+<form id="up" method="POST" action="/update" enctype="multipart/form-data">
   <section class="card"><h2>固件文件</h2>
-    <input type="file" name="f" accept=".bin" style="padding:10px;font-size:13px">
-    <p class="hint">上传期间不要断电，屏幕会显示 <code>OTA writing</code>。</p>
+    <input id="f" type="file" name="f" accept=".bin" style="padding:10px;font-size:13px">
+    <p class="hint">上传期间不要断电，设备屏幕同步显示 <code>OTA writing</code>。</p>
+    <p id="pg" class="prog">等待选择文件</p>
   </section>
-  <button type="submit">上传并刷写</button>
+  <button id="go" type="submit">上传并刷写</button>
 </form>
+<script>
+var f=document.getElementById('f'),pg=document.getElementById('pg'),go=document.getElementById('go');
+document.getElementById('up').onsubmit=function(e){
+  e.preventDefault();
+  if(!f.files.length){pg.textContent='先选一个 .bin 文件';return;}
+  var fd=new FormData(),x=new XMLHttpRequest(),t0=Date.now();
+  fd.append('f',f.files[0]);
+  go.disabled=true;go.textContent='上传中…';
+  x.upload.onprogress=function(ev){
+    var l=ev.loaded,t=ev.total||ev.loaded,p=t?Math.floor(l*100/t):0;
+    var sec=(Date.now()-t0)/1000,sp=sec>0.3?(l/1024/sec):0;
+    pg.textContent=Math.round(l/1024)+'K / '+Math.round(t/1024)+'K  ·  '+p+'%'+(sp>0?'  ·  '+Math.round(sp)+' KB/s':'');
+  };
+  x.onload=function(){
+    document.open();document.write(x.responseText);document.close();
+  };
+  x.onerror=function(){pg.textContent='上传失败，重试一次';go.disabled=false;go.textContent='上传并刷写';};
+  x.open('POST','/update',true);
+  x.send(fd);
+};
+</script>
 <div class="foot"><a class="link" href="/log">查看日志</a> · 校验失败不会写入</div>
 </div></body></html>
 )html";
@@ -168,7 +190,26 @@ static void webBegin() {
 static inline void webLoop() { if (webSrvUp) webSrv.handleClient(); }
 
 // ---- OTA 模式 ----
-static bool otaWriting = false;
+static bool     otaWriting = false;
+static uint32_t otaGot     = 0;        // 已收字节
+static uint32_t otaTotal   = 0;        // 总字节（取 Content-Length，含 multipart 边界开销，误差 <1%）
+static uint32_t otaShownK  = 0xFFFFFFFF; // 上一次刷到屏幕的 K 数，避免每包都重画
+
+// 屏幕第二行：已收/总量 + 百分比，例如 481K/481K 100%；总量未知时只显示已收
+static void otaLcdProgress() {
+  char l2[17];
+  uint32_t gotK = (otaGot + 512UL) / 1024UL;
+  if (otaTotal > 0) {
+    uint32_t totK = (otaTotal + 512UL) / 1024UL;
+    uint32_t pct  = (uint32_t)(((uint64_t)otaGot * 100ULL) / otaTotal);
+    if (pct > 100) pct = 100;
+    snprintf(l2, sizeof(l2), "%luK/%luK %lu%%",
+             (unsigned long)gotK, (unsigned long)totK, (unsigned long)pct);
+  } else {
+    snprintf(l2, sizeof(l2), "%luK", (unsigned long)gotK);
+  }
+  lcdset("OTA writing", l2);
+}
 
 static void otaUploadDone() {
   if (otaWriting) {
@@ -184,18 +225,26 @@ static void otaUploadDone() {
       String(pageHead("刷写失败")) +
       F("<div class='note'>固件没有写入。检查文件是不是 .bin、体积是否超过分区上限。</div>"
         "<div class='foot'><a class='link' href='/'>重试</a></div></div></body></html>"));
-    lcdset("OTA failed", "check file");
+    char lb[17];
+    snprintf(lb, sizeof(lb), "%luK only", (unsigned long)((otaGot + 512UL) / 1024UL));
+    lcdset("OTA failed", lb);
   }
 }
 
 static void otaUploadData() {
   HTTPUpload& up = webSrv.upload();
   if (up.status == UPLOAD_FILE_START) {
-    lcdset("OTA writing", "...");
-    logf("[ota] start %s\n", up.filename.c_str());
+    otaGot    = 0;
+    otaTotal  = (uint32_t)webSrv.header("Content-Length").toInt();
+    otaShownK = 0xFFFFFFFF;
+    otaLcdProgress();
+    logf("[ota] start %s total=%lu\n", up.filename.c_str(), (unsigned long)otaTotal);
     otaWriting = Update.begin((size_t)-1);
     if (!otaWriting) logf("[ota] begin failed err=%d\n", Update.getError());
   } else if (up.status == UPLOAD_FILE_WRITE) {
+    otaGot += up.currentSize;
+    uint32_t k = (otaGot + 512UL) / 1024UL;
+    if (k != otaShownK) { otaShownK = k; otaLcdProgress(); }   // 每涨 1KB 刷新一次
     if (otaWriting) {
       if (Update.write(up.buf, up.currentSize) != up.currentSize) {
         otaWriting = false;
@@ -205,7 +254,8 @@ static void otaUploadData() {
   } else if (up.status == UPLOAD_FILE_END) {
     if (otaWriting) {
       otaWriting = Update.end(true);
-      logf("[ota] end %u bytes %s\n", (unsigned)up.totalSize, otaWriting ? "ok" : "fail");
+      if (otaWriting) { char lt[17]; snprintf(lt, sizeof(lt), "%luK ok", (unsigned long)((otaGot + 512UL) / 1024UL)); lcdset("OTA done", lt); }
+      logf("[ota] end %lu bytes %s\n", (unsigned long)up.totalSize, otaWriting ? "ok" : "fail");
     }
   }
 }

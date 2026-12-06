@@ -29,6 +29,8 @@ input{width:100%;padding:12px 13px;border-radius:11px;border:1px solid #2a3140;b
 color:#e9ecf2;font-size:15px;outline:none;transition:border-color .15s,box-shadow .15s}
 input::placeholder{color:#586072}
 input:focus{border-color:#ff8f4e;box-shadow:0 0 0 3px rgba(255,143,78,.16)}
+.prog{margin:14px 0 0;padding:11px 13px;border-radius:10px;background:#0e1319;border:1px solid #232b37;color:#ffb27a;font:600 13px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.4px;text-align:center}
+button:disabled{opacity:.55;cursor:default}
 .hint{font-size:12px;color:#78808f;margin:8px 0 12px;line-height:1.55}
 .hint code{background:#0e1218;border:1px solid #262d3a;border-radius:6px;padding:1px 5px;font-size:11.5px;color:#b9c2d2}
 button{width:100%;margin-top:16px;padding:14px;border:0;border-radius:12px;cursor:pointer;
