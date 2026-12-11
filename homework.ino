@@ -1,5 +1,5 @@
 // ========================================
-// OpenStu v0.46 · 硬件端主固件
+// OpenStu v0.46.1 · 硬件端主固件
 // ESP8266 + RC522（或 PN532）+ LCD1602（并口 4 位，不用 I2C 背板）
 // ========================================
 // 交互：只有刷卡。
@@ -25,30 +25,45 @@
 #include <time.h>
 #include "logbuf.h"
 
-// ---- 串口已被 LCD 占用（D6 接 TX、D7 接 RX），Serial 全部改成"写进内存日志" ----
-// 只要不调用真正的 Serial.begin，UART 就不会把 GPIO1 抢回去，屏幕才能正常刷。
-// 打印的内容进 1.4KB 环形缓冲，网页 /log 能看到，等于把串口搬到网页上。
-struct NullSerialT {
-  void begin(unsigned long) {}
+// ---- 换 OLED 之后 TX(GPIO1)/RX(GPIO3) 空出来了 ----
+// 真串口恢复可用（115200），同时仍然把每一行抄一份进 1.4KB 环形日志，
+// 网页 /log 照旧能看到，等于"串口 + 网页"双份输出。
+struct TeeSerialT {
+  void begin(unsigned long b) { ::Serial.begin(b); }
   void printf(const char* fmt, ...) {
     char b[160];
     va_list ap; va_start(ap, fmt);
-    int n = xfmtv(b, sizeof(b), fmt, ap);
+    int n = vsnprintf(b, sizeof(b), fmt, ap);
     va_end(ap);
-    if (n > 0) logAppend(b, (n < (int)sizeof(b)) ? (size_t)n : sizeof(b) - 1);
+    if (n <= 0) return;
+    size_t el = (n < (int)sizeof(b)) ? (size_t)n : sizeof(b) - 1;
+    ::Serial.write((const uint8_t*)b, el);
+    logAppend(b, el);
   }
-  void println(const char* s) { logf("%s\n", s); }
-  void print(const char* s)   { logf("%s", s); }
-  template <typename... A> void print(A...) {}
-  template <typename... A> void println(A...) {}
-  int    available() { return 0; }
-  String readStringUntil(char c) { return String(); }
+  void println(const char* s)  { printf("%s\n", s ? s : ""); }
+  void print(const char* s)    { printf("%s", s ? s : ""); }
+  void println(const String& s){ printf("%s\n", s.c_str()); }
+  void print(const String& s)  { printf("%s", s.c_str()); }
+  void println()               { printf("\n"); }
+  void print(unsigned long v)   { printf("%lu", v); }
+  void println(unsigned long v) { printf("%lu\n", v); }
+  void print(int v)             { printf("%d", v); }
+  void println(int v)           { printf("%d\n", v); }
+  void print(char c)            { printf("%c", c); }
+  void println(char c)          { printf("%c\n", c); }
+  void print(const IPAddress& ip)   { printf("%s", ip.toString().c_str()); }
+  void println(const IPAddress& ip) { printf("%s\n", ip.toString().c_str()); }
+  int    available() { return ::Serial.available(); }
+  String readStringUntil(char c) { return ::Serial.readStringUntil(c); }
 };
-static NullSerialT NullSerial;
-#define Serial NullSerial
+static TeeSerialT TeeSerial;
+#define Serial TeeSerial
 
 #include "cardreader.h"
 #include "input.h"
+#include "button.h"
+#include "menu.h"
+#include "cnfont.h"
 
 // 这两项要提前声明：网页状态页在 ota_web.h 里要用
 static int doneItems  = 0;
@@ -72,19 +87,27 @@ static int totalItems = 0;
 #define CARD_SUBJECT_MAX     16          // 学科数上限，超过只取前 16 科
 #define TIME_VALID_EPOCH     1600000000UL  // 2020-09 之后才算授时成功
 
+// 上电自动拉字库：局域网里放 HTTP 服务，根目录丢 hzk16.bin
+#define FONT_HOST            "192.168.3.54"
+#define FONT_URL_PATH        "/hzk16.bin"
+#define FONT_BYTES           261696UL
+#define FONT_TIMEOUT_MS      15000UL
+
 // ---------- 读卡模式（上电 3 秒窗口） ----------
 // D3 / GPIO0 在启动后 3 秒内被拉低 → 不进班级交作业系统，改成"读卡登记模式"：
 // 只读卡、只吐串口、只显示最近一张卡的 UID，供网页「硬件登记」把 UID 绑到学号。
 // 注意：GPIO0 在复位瞬间被采样，上电前就短接会让板子进 UART 下载模式；
 //       所以触发要在板子跑起来之后（3 秒窗口内）再拉低。
-// D3 已被 LCD 的 RS 占用，读卡登记模式的上电窗口取消：置 255 即关闭
-#define CARD_MODE_PIN        255
+// 换 OLED 后 D3 空出来了，读卡登记模式的上电窗口恢复
+#define CARD_MODE_PIN        0
 #define CARD_MODE_WINDOW_MS  3000UL
 #define CARD_MODE_LED_PIN    2            // 板载 LED = D4/GPIO2，低电平点亮
 #define CARD_MODE_BLINK_MS   60UL         // 窗口内爆闪间隔
 
 static uint8_t  requiredList[CARD_SUBJECT_MAX];
+static char     subjectName[CARD_SUBJECT_MAX][20];
 static int      requiredCount = 0;
+static int      classStudents = 0;
 static uint32_t statusUntil   = 0;        // 0 = 显示时钟
 static uint32_t lastClockMs   = 0;
 static uint32_t lastNtpMs     = 0;
@@ -120,8 +143,8 @@ static bool inSubmitWindow(const struct tm& t) {
 
 static void todayString(char* out, size_t cap) {
   struct tm t;
-  if (!readLocalTime(&t)) { xfmt(out, cap, "1970-01-01"); return; }
-  xfmt(out, cap, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  if (!readLocalTime(&t)) { snprintf(out, cap, "1970-01-01"); return; }
+  strftime(out, cap, "%Y-%m-%d", &t);
 }
 
 // ========================================
@@ -129,33 +152,102 @@ static void todayString(char* out, size_t cap) {
 // ========================================
 static void buildProgress(char* out, size_t cap) {
   char left[12];
-  xfmt(left, sizeof(left), "%d/%d", doneItems, totalItems);
+  snprintf(left, sizeof(left), "%d/%d", doneItems, totalItems);
 
   int pct = totalItems > 0 ? (int)(((long)doneItems * 100L) / totalItems) : 0;
   char right[8];
-  xfmt(right, sizeof(right), "%d%%", pct);
+  snprintf(right, sizeof(right), "%d%%", pct);
 
   int pad = LCD_COLS - (int)strlen(left) - (int)strlen(right);
   if (pad < 1) pad = 1;
-  if (pad > 16) pad = 16;
-  char sp[17];
-  memset(sp, ' ', pad); sp[pad] = '\0';
-  xfmt(out, cap, "%s%s%s", left, sp, right);
+  snprintf(out, cap, "%s%*s%s", left, pad, "", right);
 }
 
-static void showClock() {
-  struct tm t;
-  char line1[17];
-  if (readLocalTime(&t)) {
-    if (debugMode) xfmt(line1, sizeof(line1), "%02d:%02d:%02d DBG", t.tm_hour, t.tm_min, t.tm_sec);
-    else           xfmt(line1, sizeof(line1), "%02d:%02d:%02d",      t.tm_hour, t.tm_min, t.tm_sec);
+// ---- 科目名（UTF-8，来自 /homework/required 的 subjectNames）----
+static int cnLen(const char* s) {
+  uint16_t u[32];
+  return cnUtf8ToUnicode(s, u, 32);
+}
+
+static void parseSubjectNames(const char* payload) {
+  for (int i = 0; i < CARD_SUBJECT_MAX; ++i) subjectName[i][0] = 0;
+  const char* p = strstr(payload, "\"subjectNames\"");
+  if (!p) return;
+  const char* q = strchr(p, '{');
+  if (!q) return;
+  ++q;
+  while (*q && *q != '}') {
+    while (*q == ' ' || *q == ',') ++q;
+    if (*q != '"') break;
+    int id = atoi(q + 1);
+    const char* k = strchr(q + 1, '"');
+    if (!k) break;
+    const char* colon = strchr(k, ':');
+    if (!colon) break;
+    const char* vs = strchr(colon, '"');
+    if (!vs) break;
+    const char* ve = strchr(vs + 1, '"');
+    if (!ve) break;
+    if (id >= 0 && id < CARD_SUBJECT_MAX) {
+      int n = (int)(ve - vs - 1);
+      if (n > 19) n = 19;
+      memcpy(subjectName[id], vs + 1, n);
+      subjectName[id][n] = 0;
+    }
+    q = ve + 1;
+  }
+}
+
+// 主界面：上面轮播今天要交的科目，下面时间 + 进度
+static void showHome() {
+  screenClear();
+
+  if (requiredCount == 0) {
+    screenText(4, 0, "No homework");
   } else {
-    xfmt(line1, sizeof(line1), debugMode ? "nodbg clock" : "time sync..");
+    const int PER = 2;
+    int pages = (requiredCount + PER - 1) / PER;
+    int pi = pages > 1 ? (int)((millis() / 4000UL) % (uint32_t)pages) : 0;
+    int first = pi * PER;
+    int last  = first + PER;
+    if (last > requiredCount) last = requiredCount;
+
+    int totalW = 0;
+    for (int i = first; i < last; ++i) {
+      const char* nm = subjectName[requiredList[i]];
+      totalW += nm[0] ? cnLen(nm) * 16 : 16;
+      if (i + 1 < last) totalW += 8;
+    }
+    int c = (128 - totalW) / 2;
+    if (c < 0) c = 0;
+    for (int i = first; i < last; ++i) {
+      const char* nm = subjectName[requiredList[i]];
+      if (nm[0] && cnReady()) {
+        c = screenCN((uint8_t)c, 0, nm);
+      } else {
+        char t[8];
+        snprintf(t, sizeof(t), "S%d", requiredList[i]);
+        screenText((uint8_t)(c / 6), 0, t);
+        c += 16;
+      }
+      c += 8;
+    }
   }
 
-  char line2[17];
-  buildProgress(line2, sizeof(line2));
-  lcdset(line1, line2);
+  screenText(0, 2, "--------------------");
+
+  struct tm t;
+  char line[17];
+  if (readLocalTime(&t)) strftime(line, sizeof(line), "%H:%M:%S", &t);
+  else                   snprintf(line, sizeof(line), "--:--:--");
+  screenText((uint8_t)((21 - (int)strlen(line)) / 2), 4, line);
+
+  char pr[17];
+  buildProgress(pr, sizeof(pr));
+  screenText(0, 6, pr);
+
+  screenText(0, 7, debugMode ? "DEBUG" : "OpenStu");
+  screenFlush();
 }
 
 static void showMessage(const char* msg) {
@@ -176,7 +268,7 @@ static int fetchRequired() {
   todayString(date, sizeof(date));
 
   char url[192];
-  xfmt(url, sizeof(url),
+  snprintf(url, sizeof(url),
            "https://%s/api/class/%s/homework/required?date=%s",
            serverHost, classId, date);
 
@@ -196,9 +288,9 @@ static int fetchRequired() {
   String payload = http.getString();
   http.end();                            // 连接立刻释放，别占着 RAM
 
-  int studentCount = 0;
+  classStudents = 0;
   const char* p = strstr(payload.c_str(), "\"studentCount\"");
-  if (p) { p = strchr(p, ':'); if (p) studentCount = atoi(p + 1); }
+  if (p) { p = strchr(p, ':'); if (p) classStudents = atoi(p + 1); }
 
   int submitted = 0;
   p = strstr(payload.c_str(), "\"submitted\"");
@@ -220,12 +312,14 @@ static int fetchRequired() {
     }
   }
 
-  totalItems = studentCount * requiredCount;
+  parseSubjectNames(payload.c_str());
+
+  totalItems = classStudents * requiredCount;
   doneItems  = submitted;                // 以服务端为准：重启后不会重复计数
   if (doneItems > totalItems) doneItems = totalItems;
 
   Serial.printf("[hw] date=%s students=%d required=%d submitted=%d total=%d\n",
-                date, studentCount, requiredCount, submitted, totalItems);
+                date, classStudents, requiredCount, submitted, totalItems);
   return 0;
 }
 
@@ -247,12 +341,12 @@ static int postUpdate(const uint8_t* uid, uint8_t len, uint8_t subjectId, bool* 
   todayString(date, sizeof(date));
 
   char body[96];
-  xfmt(body, sizeof(body),
+  snprintf(body, sizeof(body),
            "{\"uid\":%s,\"target_date\":\"%s\",\"subject_id\":%u}",
            uidJson, date, subjectId);
 
   char url[160];
-  xfmt(url, sizeof(url), "https://%s/api/class/%s/homework/update", serverHost, classId);
+  snprintf(url, sizeof(url), "https://%s/api/class/%s/homework/update", serverHost, classId);
 
   WiFiClientSecure client;
   client.setInsecure();
@@ -360,7 +454,7 @@ static void uidToCompact(const uint8_t* uid, uint8_t len, char* out) {
   out[0] = '\0';
   for (uint8_t i = 0; i < len; ++i) {
     char b[3];
-    xfmt(b, sizeof(b), "%02X", uid[i]);
+    snprintf(b, sizeof(b), "%02X", uid[i]);
     strcat(out, b);
   }
 }
@@ -416,20 +510,298 @@ static void runCardMode() {
   }
 }
 
+
+
+// ========================================
+// 手动补登记：刷卡 -> 选学号 -> 选科目 -> 提交
+// 全程用同一个按钮，长按 2 秒随时退出
+// ========================================
+static int pickValue(const char* title, int min, int max, const char* (*label)(int)) {
+  int v = min;
+  uint16_t guard = 0;
+  while (true) {
+    char a[LCD_COLS + 1], b[LCD_COLS + 1];
+    snprintf(a, sizeof(a), "%s", title);
+    const char* lb = label ? label(v) : nullptr;
+    if (lb && lb[0]) snprintf(b, sizeof(b), "%d %s", v, lb);
+    else             snprintf(b, sizeof(b), "%d", v);
+    lcdset(a, b);
+
+    btnPoll();
+    BtnEvent e = btnTake();
+    if (e == BTN_CLICK) {
+      ++v;
+      if (v > max) v = min;
+    } else if (e == BTN_DOUBLE) {
+      return v;
+    } else if (e == BTN_LONG) {
+      return -1;
+    }
+    if (++guard == 0) break;
+    delay(20);
+  }
+  return -1;
+}
+
+static const char* sidLabel(int v) { return ""; }
+static const char* subjLabel(int v) {
+  if (v < 0 || v >= requiredCount) return "";
+  return subjectName[requiredList[v]];
+}
+
+static int manualPost(const uint8_t* uid, uint8_t len, int sid, int subjIdx) {
+  char hex[3 * CARD_UID_MAX + 1];
+  uidToHex(uid, len, hex);
+
+  char url[192];
+  snprintf(url, sizeof(url), "https://%s/api/class/%s/uuids/add", serverHost, classId);
+
+  char body[256];
+  snprintf(body, sizeof(body),
+           "{\"student_id\":%d,\"uid\":\"%s\",\"subject_id\":%d,\"target_date\":\"%s\"}",
+           sid, hex, requiredList[subjIdx], "");
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setBufferSizes(1024, 1024);
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  if (!http.begin(client, url)) return -1;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Password", classPassword);
+  http.addHeader("X-Password-Hash", classPasswordHash);
+  int code = http.POST((uint8_t*)body, strlen(body));
+  http.end();
+  return code;
+}
+
+static void runManualAdd() {
+  if (classStudents <= 0 || requiredCount == 0) {
+    menuStatus("No data", 1800);
+    return;
+  }
+
+  lcdset("Scan card", "hold 2s exit");
+  uint8_t uid[CARD_UID_MAX];
+  uint8_t len = 0;
+  uint32_t t0 = millis();
+  bool got = false;
+  while (millis() - t0 < 30000UL) {
+    if (cardReadNew(uid, len, 300)) { got = true; break; }
+    btnPoll();
+    if (btnTake() == BTN_LONG || btnDown()) {
+      if (btnHeldMs() > 2000) return;
+    }
+    delay(10);
+  }
+  if (!got) { menuStatus("No card", 1500); return; }
+
+  char hex[3 * CARD_UID_MAX + 1];
+  uidToHex(uid, len, hex);
+  lcdset("Card", hex);
+  delay(600);
+
+  int sid = pickValue("Student", 1, classStudents, sidLabel);
+  if (sid < 0) return;
+
+  int si = pickValue("Subject", 0, requiredCount - 1, subjLabel);
+  if (si < 0) return;
+
+  lcdset("Submitting", "");
+  int code = manualPost(uid, len, sid, si);
+  if (code == 200)      menuStatus("Saved", 2000);
+  else if (code < 0)    menuStatus("Net error", 2000);
+  else {
+    char b[SCREEN_COLS + 1];
+    snprintf(b, sizeof(b), "HTTP %d", code);
+    menuStatus(b, 2000);
+  }
+}
+
+
+// ========================================
+// 上电从局域网拉字库
+// ========================================
+static bool fetchFont() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (!ensureFs()) return false;
+
+  char url[64];
+  snprintf(url, sizeof(url), "http://%s%s", FONT_HOST, FONT_URL_PATH);
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(8000);
+  if (!http.begin(client, url)) {
+    Serial.printf("[font] begin fail %s\n", url);
+    return false;
+  }
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[font] GET %s -> %d\n", url, code);
+    http.end();
+    return false;
+  }
+  int len = http.getSize();
+  Serial.printf("[font] size=%d expect=%lu\n", len, (unsigned long)FONT_BYTES);
+  if (len != (int)FONT_BYTES) {
+    http.end();
+    return false;
+  }
+
+  File f = LittleFS.open("/hzk16.bin", "w");
+  if (!f) { http.end(); return false; }
+
+  WiFiClient* stream = http.getStreamPtr();
+  uint8_t buf[512];
+  uint32_t written = 0;
+  uint32_t lastData = millis();
+
+  while (written < FONT_BYTES) {
+    size_t avail = stream->available();
+    if (avail) {
+      size_t n = stream->readBytes(buf, avail > sizeof(buf) ? sizeof(buf) : avail);
+      if (n) {
+        f.write(buf, n);
+        written += n;
+        lastData = millis();
+      }
+    } else {
+      if (!http.connected() || millis() - lastData > 5000UL) break;
+      delay(5);
+    }
+  }
+  f.close();
+  http.end();
+
+  bool ok = (written == FONT_BYTES);
+  Serial.printf("[font] wrote %lu / %lu -> %s\n",
+                (unsigned long)written, (unsigned long)FONT_BYTES, ok ? "ok" : "FAIL");
+  if (!ok) LittleFS.remove("/hzk16.bin");   // 残缺文件别留着
+  return ok;
+}
+
+// ========================================
+// 设置菜单动作
+// ========================================
+static void flagSave(const char* path) {
+  if (!ensureFs()) return;
+  File f = LittleFS.open(path, "w");
+  if (f) { f.print("1"); f.close(); }
+}
+
+static void flagClear(const char* path) {
+  if (ensureFs()) LittleFS.remove(path);
+}
+
+static void menuAction(int8_t id, int8_t page) {
+  (void)page;
+  switch (id) {
+    case ACT_BOOT_OTA:
+      flagClear(CARD_FLAG_FILE);
+      flagSave(OTA_FLAG_FILE);
+      menuStatus("Next boot: OTA", 2000);
+      break;
+
+    case ACT_BOOT_CARD:
+      flagClear(OTA_FLAG_FILE);
+      flagSave(CARD_FLAG_FILE);
+      menuStatus("Next boot: card", 2000);
+      break;
+
+    case ACT_MANUAL_ADD:
+      menuPush(1);
+      break;
+
+    case ACT_DEBUG_TOGGLE:
+      debugMode = !debugMode;
+      if (debugMode) flagSave(DEBUG_FLAG_FILE);
+      else           flagClear(DEBUG_FLAG_FILE);
+      menuStatus(debugMode ? "Debug ON" : "Debug OFF", 1500);
+      break;
+
+    case ACT_WIFI_AP:
+      flagSave(CONFIG_FLAG_FILE);
+      menuStatus("Reboot to setup", 2000);
+      break;
+
+    case ACT_SHUTDOWN:
+      menuStatus("Power off...", 1200);
+      delay(1200);
+#ifdef POWER_HOLD_PIN
+      pinMode(POWER_HOLD_PIN, OUTPUT);
+      digitalWrite(POWER_HOLD_PIN, LOW);
+      while (true) delay(1000);
+#else
+      menuStatus("No power ctrl", 2000);
+#endif
+      break;
+
+    case ACT_INFO: {
+      IPAddress ip = WiFi.localIP();
+      char buf[SCREEN_COLS + 1];
+      snprintf(buf, sizeof(buf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+      menuStatus(buf, 2500);
+      break;
+    }
+
+    case ACT_SYNC_TIME:
+      ntpStart();
+      menuStatus("Sync started", 2000);
+      break;
+
+    case ACT_BATTERY: {
+      int raw = analogRead(A0);
+      float v = raw * 4.2f / 1023.0f;
+      int pct = (int)((v - 3.2f) * 100.0f / 1.0f);
+      if (pct < 0) pct = 0;
+      if (pct > 100) pct = 100;
+      char b[SCREEN_COLS + 1];
+      snprintf(b, sizeof(b), "%.2fV  %d%%", v, pct);
+      menuStatus(b, 3000);
+      break;
+    }
+
+    case ACT_RESET_CFG:
+      if (ensureFs()) {
+        LittleFS.remove("/wifi.txt");
+        LittleFS.remove("/class.txt");
+        LittleFS.remove("/server.txt");
+      }
+      menuStatus("Reset, rebooting", 1500);
+      delay(1500);
+      ESP.restart();
+      break;
+
+    case ACT_MANUAL_SCAN:
+      runManualAdd();
+      break;
+    case ACT_MANUAL_SUBJ:
+    case ACT_MANUAL_TYPE:
+    case ACT_MANUAL_SUBMIT:
+      menuStatus("Font not ready", 1500);
+      break;
+
+    default:
+      break;
+  }
+}
+
 void setup() {
+  Serial.begin(115200);        // 先开串口，屏幕初始化的日志才看得见
   screeninit();
-  Serial.begin(115200);
   delay(200);
   Serial.println();
   Serial.println("=== OpenStu card reader ===");
 
   // 先给 3 秒窗口：D3(GPIO0) 被拉低 → 读卡登记模式；否则继续走原系统
-  lcdset("OpenStu boot", "D3 low, LED on");
-  if (cardModeRequested()) {
+  lcdset("OpenStu boot", "");
+
+  // 菜单里选过「下次启动进读卡模式」：一次性，进了就清
+  if (ensureFs() && LittleFS.exists(CARD_FLAG_FILE)) {
+    LittleFS.remove(CARD_FLAG_FILE);
     runCardMode();      // 不返回
   }
-
-  lcdset("OpenStu boot", "");
 
   // 1) 读卡芯片
   if (!cardBegin()) {
@@ -438,6 +810,9 @@ void setup() {
     delay(3000);
     ESP.restart();
   }
+
+  cnBegin();
+  menuInit(menuAction);
 
   // 2) 配网：网页点过"重新配网"就强制进 AP；否则配置任一缺失也进 AP
   bool forceConfig = ensureFs() && LittleFS.exists(CONFIG_FLAG_FILE);
@@ -468,10 +843,23 @@ void setup() {
   {
     char ipbuf[17];
     IPAddress ip = WiFi.localIP();
-    xfmt(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+    snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
     lcdset("STA ok  http://", ipbuf);
     Serial.printf("[net] ip shown on lcd: %s\n", ipbuf);
     delay(STA_IP_HOLD_MS);
+  }
+
+  // 上电先拉字库：192.168.3.54 上有 hzk16.bin 就用它，没有就用本地缓存
+  lcdset("Font fetch", FONT_HOST);
+  if (fetchFont()) {
+    Serial.println("[font] downloaded from lan");
+  } else {
+    Serial.println("[font] lan fetch failed, use local");
+  }
+  if (!cnBegin()) {
+    lcdset("No font", "show blocks");
+    Serial.println("[font] no local font, drawing blocks");
+    delay(1200);
   }
 
   // 网页上点过"进 OTA"：带标记重启后直接进刷机模式，刷完自动回正常流程
@@ -504,7 +892,7 @@ void setup() {
   } else if (requiredCount == 0) {
     lcdset("No homework today", "");
   } else {
-    showClock();
+    showHome();
   }
 
   lastNtpMs   = millis();
@@ -517,6 +905,42 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
+
+  btnPoll();
+
+  // 设置菜单优先；菜单自己处理按键和重绘
+  if (menuActive()) {
+    menuLoop();
+    delay(5);
+    return;
+  }
+
+  // 主界面：按住 3 秒进设置，期间在屏幕上画进度
+  {
+    BtnEvent e = btnTake();
+    static bool     mainDown = false;
+    static uint32_t lastHoldDraw = 0;
+    bool d = btnDown();
+    if (e == BTN_LONG) {
+      menuOpen();
+      lastClockMs = 0;
+      mainDown = d;
+      return;
+    }
+    if (d) {
+      if (now - lastHoldDraw >= 100) {
+        lastHoldDraw = now;
+        char a[LCD_COLS + 1], b[LCD_COLS + 1];
+        snprintf(a, sizeof(a), "HOLD %.1fs", btnHeldMs() / 1000.0);
+        snprintf(b, sizeof(b), "%.1f / 3.0", btnHeldMs() / 1000.0);
+        lcdset(a, b);
+      }
+    } else if (mainDown) {
+      lastClockMs = 0;      // 松开，下一拍重绘时钟
+      statusUntil = 0;
+    }
+    mainDown = d;
+  }
 
   webLoop();            // 处理 /log、/reboot-ota
 
@@ -543,10 +967,10 @@ void loop() {
   }
 
   // 状态消息到期回时钟
-  if (statusUntil && (int32_t)(now - statusUntil) >= 0) statusUntil = 0;
+  if (statusUntil && (int32_t)(now - statusUntil) >= 0) { statusUntil = 0; lastClockMs = 0; }
   if (!statusUntil && (now - lastClockMs >= 1000UL)) {
     lastClockMs = now;
-    showClock();
+    showHome();
   }
 
   // 刷卡

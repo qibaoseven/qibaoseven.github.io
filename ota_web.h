@@ -17,6 +17,7 @@
 #define OTA_FLAG_FILE "/ota.flag"
 #define DEBUG_FLAG_FILE "/dbg.on"      // 后门模式开关落盘标记
 #define CONFIG_FLAG_FILE "/cfg.flag"   // 请求重新配网的一次性标记
+#define CARD_FLAG_FILE   "/card.on"    // 菜单里选了「下次启动进读卡模式」
 #define OTA_WINDOW_MS (10UL * 60UL * 1000UL)   // OTA 模式最多开 10 分钟
 
 static ESP8266WebServer webSrv(80);
@@ -25,15 +26,6 @@ static bool               debugMode = false;   // true = 刷卡不看提交时�
 
 // 页面公共头（logo + 标题 + 副标题）
 static String pageHead(const char* sub) {
-#ifdef MINI_UI
-  String h = F("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
-               "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-               "<link rel='stylesheet' href='/style.css'><title>OpenStu</title></head><body>"
-               "<h1>OpenStu 刷卡终端</h1><div class='sub'>");
-  h += sub;
-  h += F("</div>");
-  return h;
-#else
   String h = F("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                "<link rel='stylesheet' href='/style.css'><title>OpenStu</title></head><body><div class='wrap'>"
@@ -41,14 +33,13 @@ static String pageHead(const char* sub) {
   h += sub;
   h += F("</div></div></div>");
   return h;
-#endif
 }
 
 static String fmtUptime() {
   uint32_t s = millis() / 1000UL;
   char b[28];
-  if (s >= 3600UL) xfmt(b, sizeof(b), "%lu 小时 %lu 分", (unsigned long)(s / 3600UL), (unsigned long)((s % 3600UL) / 60UL));
-  else             xfmt(b, sizeof(b), "%lu 分 %lu 秒", (unsigned long)(s / 60UL), (unsigned long)(s % 60UL));
+  if (s >= 3600UL) snprintf(b, sizeof(b), "%lu 小时 %lu 分", (unsigned long)(s / 3600UL), (unsigned long)((s % 3600UL) / 60UL));
+  else             snprintf(b, sizeof(b), "%lu 分 %lu 秒", (unsigned long)(s / 60UL), (unsigned long)(s % 60UL));
   return String(b);
 }
 
@@ -56,7 +47,7 @@ static String fmtUptime() {
 static String buildIndexPage() {
   IPAddress ip = WiFi.localIP();
   char ipbuf[17];
-  xfmt(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+  snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
 
   String p = pageHead("运行中 · ESP8266 刷卡终端");
 
@@ -91,7 +82,7 @@ static String buildIndexPage() {
   p += F("<a class='link' href='/log' style='display:block;text-align:center;margin-top:16px'>查看运行日志 →</a>");
   p += F("</section>");
 
-  p += F("<div class='foot'>固件 v0.46 · OTA 模式最多开启 10 分钟</div></div></body></html>");
+  p += F("<div class='foot'>固件 v0.46.1 · OTA 模式最多开启 10 分钟</div></div></body></html>");
   return p;
 }
 
@@ -112,30 +103,7 @@ static void webServeLog(bool withRefresh) {
   webSrv.send(200, "text/html; charset=utf-8", p);
 }
 
-// ---- OTA 上传页（精简版：1M64）----
-#ifdef MINI_UI
-static const char OTA_PAGE[] PROGMEM = R"html(<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenStu OTA</title>
-<link rel="stylesheet" href="/style.css"></head><body>
-<h1>OTA 刷机</h1>
-<p class="note">选 homework.ino.bin 上传，本模式最多 10 分钟，过程中不要断电。</p>
-<form id="up" method="POST" action="/update" enctype="multipart/form-data">
-<input id="f" type="file" name="f" accept=".bin">
-<p id="pg" class="prog">等待选择文件</p>
-<button id="go" type="submit">上传并刷写</button></form>
-<script>
-var f=document.getElementById('f'),pg=document.getElementById('pg'),go=document.getElementById('go');
-document.getElementById('up').onsubmit=function(e){e.preventDefault();if(!f.files.length){pg.textContent='先选 .bin 文件';return;}
-var fd=new FormData(),x=new XMLHttpRequest();fd.append('f',f.files[0]);go.disabled=1;
-x.upload.onprogress=function(v){var t=v.total||v.loaded;pg.textContent=Math.round(v.loaded/1024)+'K / '+Math.round(t/1024)+'K · '+(t?Math.floor(v.loaded*100/t):0)+'%';};
-x.onload=function(){document.open();document.write(x.responseText);document.close();};
-x.onerror=function(){pg.textContent='上传失败，重试';go.disabled=0;};
-x.open('POST','/update',true);x.send(fd);};
-</script>
-<p class="foot"><a class="link" href="/log">日志</a> · 校验失败不会写入</p>
-</body></html>)html";
-#else
-// ---- OTA 上传页（完整版）----
+// ---- OTA 上传页 ----
 static const char OTA_PAGE[] PROGMEM = R"html(
 <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -175,7 +143,6 @@ document.getElementById('up').onsubmit=function(e){
 <div class="foot"><a class="link" href="/log">查看日志</a> · 校验失败不会写入</div>
 </div></body></html>
 )html";
-#endif
 
 // ---- 正常模式 ----
 static void webBegin() {
@@ -237,10 +204,10 @@ static void otaLcdProgress() {
     uint32_t totK = (otaTotal + 512UL) / 1024UL;
     uint32_t pct  = (uint32_t)(((uint64_t)otaGot * 100ULL) / otaTotal);
     if (pct > 100) pct = 100;
-    xfmt(l2, sizeof(l2), "%luK/%luK %lu%%",
+    snprintf(l2, sizeof(l2), "%luK/%luK %lu%%",
              (unsigned long)gotK, (unsigned long)totK, (unsigned long)pct);
   } else {
-    xfmt(l2, sizeof(l2), "%luK", (unsigned long)gotK);
+    snprintf(l2, sizeof(l2), "%luK", (unsigned long)gotK);
   }
   lcdset("OTA writing", l2);
 }
@@ -260,7 +227,7 @@ static void otaUploadDone() {
       F("<div class='note'>固件没有写入。检查文件是不是 .bin、体积是否超过分区上限。</div>"
         "<div class='foot'><a class='link' href='/'>重试</a></div></div></body></html>"));
     char lb[17];
-    xfmt(lb, sizeof(lb), "%luK only", (unsigned long)((otaGot + 512UL) / 1024UL));
+    snprintf(lb, sizeof(lb), "%luK only", (unsigned long)((otaGot + 512UL) / 1024UL));
     lcdset("OTA failed", lb);
   }
 }
@@ -288,7 +255,7 @@ static void otaUploadData() {
   } else if (up.status == UPLOAD_FILE_END) {
     if (otaWriting) {
       otaWriting = Update.end(true);
-      if (otaWriting) { char lt[17]; xfmt(lt, sizeof(lt), "%luK ok", (unsigned long)((otaGot + 512UL) / 1024UL)); lcdset("OTA done", lt); }
+      if (otaWriting) { char lt[17]; snprintf(lt, sizeof(lt), "%luK ok", (unsigned long)((otaGot + 512UL) / 1024UL)); lcdset("OTA done", lt); }
       logf("[ota] end %lu bytes %s\n", (unsigned long)up.totalSize, otaWriting ? "ok" : "fail");
     }
   }
@@ -310,7 +277,7 @@ static void otaRunMode() {
   char ipbuf[17];
   if (WiFi.status() == WL_CONNECTED) {
     IPAddress a = WiFi.localIP();
-    xfmt(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+    snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
     logf("[ota] http://%s/\n", ipbuf);
   } else {
     strcpy(ipbuf, "no wifi");
