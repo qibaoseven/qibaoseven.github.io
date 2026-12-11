@@ -28,10 +28,13 @@ const {
     normalizeStudentId
 } = require('./journal');
 const {
-    getUuids,
     saveUuids,
     addUuid,
-    parseUid
+    parseUid,
+    loadUuids,
+    toObject,
+    countUids,
+    findUid
 } = require('./uuids');
 
 const JSON_PREFIX = 'JSON:';
@@ -463,11 +466,12 @@ exports.handler = async (event) => {
                 }
             }
 
-            const uuids = await getUuids(classStore);
+            const meta = await getHomeworkMeta(classStore);
+            const store = await loadUuids(classStore, meta);
             return handleResponse(200, {
                 class_id: classId,
-                count: Object.keys(uuids).length,
-                uuids
+                count: countUids(store),
+                uuids: toObject(store)
             });
         }
 
@@ -571,23 +575,36 @@ exports.handler = async (event) => {
             }
 
             try {
-                const result = await addUuid(classStore, studentId, uid);
+                const meta = await getHomeworkMeta(classStore);
+                const students = (Number(meta && meta.studentCount) || 0) + 1;
 
-                // 可选：绑卡同时登记作业（学科 + 可选作业种类）
-                let submission = null;
+                let subjectId = null;
                 if (payload.subject_id !== undefined && payload.subject_id !== null) {
-                    const subjectId = Number(payload.subject_id);
+                    subjectId = Number(payload.subject_id);
                     if (!Number.isInteger(subjectId) || subjectId < 0) {
                         return handleResponse(400, { error: '无效的学科ID' });
                     }
+                }
+
+                const rawType = payload.type_id !== undefined ? payload.type_id
+                    : (payload.homework_type !== undefined ? payload.homework_type : payload.type);
+                const typeId = (rawType === undefined || rawType === null || rawType === '')
+                    ? null : Number(rawType);
+                if (typeId !== null && (!Number.isInteger(typeId) || typeId < 0)) {
+                    return handleResponse(400, { error: '无效的作业种类' });
+                }
+
+                const result = await addUuid(classStore, studentId, uid, {
+                    meta,
+                    students,
+                    subject: subjectId === null ? 0 : subjectId,
+                    type: typeId === null ? 0 : typeId
+                });
+
+                // 可选：绑卡同时登记作业（学科 + 可选作业种类）
+                let submission = null;
+                if (subjectId !== null) {
                     const targetDate = payload.target_date || dateKey(new Date());
-                    const rawType = payload.type_id !== undefined ? payload.type_id
-                        : (payload.homework_type !== undefined ? payload.homework_type : payload.type);
-                    const typeId = (rawType === undefined || rawType === null || rawType === '')
-                        ? null : Number(rawType);
-                    if (typeId !== null && (!Number.isInteger(typeId) || typeId < 0)) {
-                        return handleResponse(400, { error: '无效的作业种类' });
-                    }
                     const sidNum = Number(studentId);
                     if (!Number.isInteger(sidNum) || sidNum < 0) {
                         return handleResponse(400, { error: '缺少或非法的 student_id' });
@@ -956,17 +973,17 @@ exports.handler = async (event) => {
                 // 用 uid 认人：把 UID 反查成学号
                 let resolvedId = student_id;
                 if (student_id === undefined) {
-                    const uuids = await getUuids(classStore);
+                    const meta = await getHomeworkMeta(classStore);
+                    const store = await loadUuids(classStore, meta);
                     const bytes = parseUid(rawUid);
                     if (!bytes) {
                         return handleResponse(400, { error: '缺少或非法的 uid（1~7 字节）' });
                     }
-                    const hex = bytes.toString('hex');
-                    const matched = Object.keys(uuids).find(k => Buffer.from(uuids[k]).toString('hex') === hex);
-                    if (!matched) {
+                    const hit = findUid(store, bytes);
+                    if (!hit) {
                         return handleResponse(404, { error: '该 UID 尚未绑定学号', code: 'UID_NOT_BOUND' });
                     }
-                    resolvedId = Number(matched);
+                    resolvedId = hit.sid;
                 } else if (!Number.isInteger(Number(student_id)) || Number(student_id) <= 0) {
                     return handleResponse(400, { error: `无效的学生ID: ${student_id}` });
                 }
