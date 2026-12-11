@@ -29,6 +29,7 @@ struct Index {
   @State marks: Record<string, boolean[]> = {};   // 学号 → 各科目是否已交（按 subjects 顺序）
   @State target: number = -1;                     // 当前要登记的学生下标，-1 表示未选
   @State moreOpen: boolean = false;                     // 当前要登记的学生下标，-1 表示未选
+  @State query: string = '';                            // 名册搜索词
 
   private ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
 
@@ -247,9 +248,41 @@ struct Index {
       }
 
       if (this.total > 0) {
-        Progress({ value: this.submitted, total: this.total, type: ProgressType.Linear })
+        Column({ space: 8 }) {
+          Row() {
+            Column({ space: 2 }) {
+              Text('今日已交').fontSize(12).fontColor('#6B7A73')
+              Row({ space: 4 }) {
+                Text(this.submitted.toString())
+                  .fontSize(36)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#1F6F54')
+                Text(`/ ${this.total}`)
+                  .fontSize(14)
+                  .fontColor('#88938D')
+                  .margin({ bottom: 8 })
+              }
+              .alignItems(VerticalAlign.Bottom)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Text(`${this.total > 0 ? Math.round(this.submitted * 100 / this.total) : 0}%`)
+              .fontSize(18)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#1F6F54')
+          }
           .width('100%')
-        Text(`已交 ${this.submitted}/${this.total}`).fontSize(12).fontColor('#666666')
+
+          Progress({ value: this.submitted, total: this.total, type: ProgressType.Linear })
+            .width('100%')
+            .color('#1F6F54')
+            .backgroundColor('#DCE9E2')
+        }
+        .padding(14)
+        .width('100%')
+        .backgroundColor(Color.White)
+        .borderRadius(18)
       }
 
       if (this.subjectNames.length > 0) {
@@ -270,18 +303,55 @@ struct Index {
         Text(this.message).fontSize(12).fontColor('#0a58ca')
       }
 
+      TextInput({ text: this.query, placeholder: '搜学号或姓名' })
+        .width('100%')
+        .height(40)
+        .borderRadius(12)
+        .backgroundColor(Color.White)
+        .onChange((v: string) => { this.query = v; })
+
       List({ space: 2 }) {
-        ForEach(this.students, (st: Student) => {
+        ForEach(this.students.filter((s: Student) => this.query.length === 0
+          || s.name.indexOf(this.query) >= 0
+          || s.id.toString().indexOf(this.query) >= 0), (st: Student) => {
           ListItem() {
             Row({ space: 10 }) {
-              Text(st.id.toString()).fontSize(14).width(36).fontColor('#666666')
-              Text(st.name).fontSize(15).layoutWeight(1)
+              Text(st.id.toString())
+                .fontSize(13)
+                .fontWeight(FontWeight.Bold)
+                .width(36)
+                .height(36)
+                .textAlign(TextAlign.Center)
+                .borderRadius(18)
+                .backgroundColor(this.doneCount(st) === this.subjects.length && this.subjects.length > 0
+                  ? '#1F6F54' : '#E6EDE8')
+                .fontColor(this.doneCount(st) === this.subjects.length && this.subjects.length > 0
+                  ? Color.White : '#4C6358')
+              Column({ space: 4 }) {
+                Text(st.name).fontSize(15).layoutWeight(1)
+                if (this.subjects.length > 0) {
+                  Row({ space: 3 }) {
+                    ForEach(this.subjects, (s: number) => {
+                      Row() {}
+                      .width(20)
+                      .height(4)
+                      .borderRadius(2)
+                      .backgroundColor(this.marks[st.id.toString()] !== undefined
+                        && this.marks[st.id.toString()][this.subjects.indexOf(s)]
+                        ? '#1F6F54' : '#DCE9E2')
+                    }, (s: number) => s.toString())
+                  }
+                }
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
               Text(`${this.doneCount(st)}/${this.subjects.length}`)
                 .fontSize(12)
-                .fontColor(this.doneCount(st) === this.subjects.length ? '#1a7f37' : '#999999')
+                .fontColor(this.doneCount(st) === this.subjects.length ? '#1F6F54' : '#999999')
             }
             .width('100%')
-            .padding({ top: 12, bottom: 12 })
+            .padding({ top: 8, bottom: 8, left: 4, right: 4 })
           }
           .onClick(() => { this.target = this.students.indexOf(st); })
         }, (st: Student) => st.id.toString() + st.name)
