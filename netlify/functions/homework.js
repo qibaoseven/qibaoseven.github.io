@@ -435,7 +435,7 @@ async function updateHomework(classStore, studentId, targetDate, subjectId, pass
     const wasSet = homeworkData[dayIndex][studentId][subjectId] === 1;
     const meta = (await getHomeworkMeta(classStore)) || {};
     const subjectTypes = typesOf(meta, subjectId);
-    const typeSets = await loadTypeSets(classStore);
+    const typeSets = await loadTypeSets(classStore, meta, actualStudents);
     const dkey = dateKey(targetDateObj);
     let changed = !wasSet;
     let typesDone = [];
@@ -460,7 +460,7 @@ async function updateHomework(classStore, studentId, targetDate, subjectId, pass
 
     // 保存数据
     const saved = await saveHomeworkData(classStore, homeworkData, password);
-    await saveTypeSets(classStore, typeSets);
+    if (typeSets.stride > 0) await saveTypeSets(classStore, typeSets);   // 没有种类时不动已有位图
     return { saved: !!saved, changed, typesDone };
 }
 
@@ -675,13 +675,25 @@ function countSubmittedForDate(homeworkData, date, required) {
 }
 
 // ========================================
-// 作业种类（第四维）
+// 作业种类（第四维）：分科定宽位图
 // ----------------------------------------
-// 主数据仍是 [天][学生][学科] 一 bit，老班级照旧能读；
-// 种类单独存明文 JSON（键 homework_types）：
-//   { "2026-11-27": { "23": { "0": [0,2] } } }
+// 主数据仍是 [天][学生][学科] 一 bit，老班级照旧能读。
+// 种类从「JSON 数组」改成「每天一块位图 Buffer」，按学科分宽：
+//   widths[s] = ceil(该科种类数 / 8)      // 6 种 = 1 字节，9 种 = 2 字节
+//   prefix[s] = sum(widths[0..s-1])
+//   stride    = sum(widths)               // 每个学生一条，占 stride 字节
+//   偏移 = sid * stride + prefix[subject]
+//   格内第 i 种 = bit (i & 7)，落在 byte (i >> 3)
+//
+// 存储形态（键 homework_types，明文 JSON）：
+//   { "__v": 2, "__w": [1,2,0,0], "__n": [6,9,0,0], "__s": 52,
+//     "days": { "2026-11-27": "<base64 位图>" } }
+// 兼容旧格式 { "2026-11-27": { "23": { "0": [0,2] } } }，读取时自动转换。
 // 学科 bit = 该科所有种类交齐才置 1。
 // ========================================
+const TYPE_STORE_KEY = 'homework_types';
+const TYPE_STORE_VERSION = 2;
+
 function typesOf(meta, subjectId) {
     if (!meta || typeof meta !== 'object') return [];
     const raw = meta.types || {};
@@ -691,39 +703,189 @@ function typesOf(meta, subjectId) {
     return value.map(v => String(v)).filter(v => v.trim() !== '');
 }
 
-async function loadTypeSets(classStore) {
-    const raw = await classStore.get('homework_types');
-    if (!raw) return {};
-    try {
-        const parsed = JSON.parse(raw);
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-    } catch (e) {
-        return {};
+// 按 meta 推算每科宽度与真实种类数；没有种类的科宽 0，整段不吃空间
+function typeWidthsFromMeta(meta, subjectCount) {
+    const widths = [];
+    const counts = [];
+    const n = Math.max(Number(subjectCount) || 0, 0);
+    for (let s = 0; s < n; s++) {
+        const c = typesOf(meta, s).length;
+        counts.push(c);
+        widths.push(c === 0 ? 0 : Math.ceil(c / 8));
     }
+    return { widths, counts };
 }
 
-async function saveTypeSets(classStore, data) {
-    await classStore.set('homework_types', JSON.stringify(data));
+function typeLayout(widths) {
+    const prefix = [0];
+    for (let i = 1; i < widths.length; i++) prefix[i] = prefix[i - 1] + widths[i - 1];
+    const stride = widths.reduce((a, b) => a + b, 0);
+    return { prefix, stride };
 }
 
-function typeSetFor(root, dkey, studentId, subjectId) {
-    if (!root || typeof root !== 'object') return [];
-    const day = root[dkey];
-    if (!day || typeof day !== 'object') return [];
-    const stu = day[String(studentId)];
-    if (!stu || typeof stu !== 'object') return [];
-    const value = stu[String(subjectId)];
-    if (!Array.isArray(value)) return [];
-    return value.map(n => Number(n)).filter(n => Number.isInteger(n) && n >= 0);
+function emptyTypeStore(widths = [], counts = [], students = 0) {
+    const { prefix, stride } = typeLayout(widths);
+    return {
+        version: TYPE_STORE_VERSION,
+        widths, counts, prefix, stride,
+        students: Math.max(Number(students) || 0, 0),
+        days: new Map()
+    };
 }
 
-function typeMark(root, dkey, studentId, subjectId, idxs) {
-    if (!root[dkey]) root[dkey] = {};
-    if (!root[dkey][String(studentId)]) root[dkey][String(studentId)] = {};
-    const marked = typeSetFor(root, dkey, studentId, subjectId);
-    idxs.forEach(i => { if (!marked.includes(i)) marked.push(i); });
-    marked.sort((a, b) => a - b);
-    root[dkey][String(studentId)][String(subjectId)] = marked;
+// 宽度或学生数变了就把旧位图重排到新布局；完全一致则直接复用
+function repackTypeStore(src, dst) {
+    if (!src || !src.stride) return dst;
+    const sameW = src.widths.length === dst.widths.length
+        && src.widths.every((w, i) => w === dst.widths[i]);
+    if (sameW && src.students === dst.students) {
+        dst.days = src.days;
+        return dst;
+    }
+    const rows = Math.min(src.students, dst.students);
+    src.days.forEach((buf, dkey) => {
+        const out = Buffer.alloc(dst.students * dst.stride);
+        for (let sid = 0; sid < rows; sid++) {
+            const subj = Math.min(src.widths.length, dst.widths.length);
+            for (let s = 0; s < subj; s++) {
+                const w = Math.min(src.widths[s] || 0, dst.widths[s] || 0);
+                if (!w) continue;
+                const from = sid * src.stride + src.prefix[s];
+                const to = sid * dst.stride + dst.prefix[s];
+                if (from + w > buf.length) continue;
+                buf.copy(out, to, from, from + w);
+            }
+        }
+        dst.days.set(dkey, out);
+    });
+    return dst;
+}
+
+/**
+ * 加载种类位图。
+ * @param {Object} classStore 存储桶
+ * @param {Object|null} meta 作业元数据（有它才能算出正确宽度）
+ * @param {number} students 学生行数（含 0 号哨兵），0 表示沿用存档里的
+ */
+async function loadTypeSets(classStore, meta = null, students = 0) {
+    const raw = await classStore.get(TYPE_STORE_KEY);
+    let parsed = null;
+    if (raw) {
+        try { parsed = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { parsed = null; }
+    }
+
+    // 目标布局：优先按 meta 推算，缺 meta 时沿用存档头
+    let widths = [];
+    let counts = [];
+    if (meta) {
+        const w = typeWidthsFromMeta(meta, meta.subjectCount || 0);
+        widths = w.widths;
+        counts = w.counts;
+    } else if (parsed && Array.isArray(parsed.__w)) {
+        widths = parsed.__w.map(Number).filter(n => Number.isInteger(n) && n >= 0);
+        counts = Array.isArray(parsed.__n)
+            ? parsed.__n.map(Number)
+            : widths.map(w => w * 8);
+    }
+
+    const rows = students > 0 ? students : (Number(parsed && parsed.__s) || 0);
+    const store = emptyTypeStore(widths, counts, rows);
+    if (!parsed) return store;
+
+    // 新格式
+    if (parsed.__v === TYPE_STORE_VERSION) {
+        const oldW = Array.isArray(parsed.__w) ? parsed.__w.map(Number) : [];
+        const oldCounts = Array.isArray(parsed.__n) ? parsed.__n.map(Number) : oldW.map(w => w * 8);
+        const oldStore = emptyTypeStore(oldW, oldCounts, Number(parsed.__s) || rows);
+        Object.keys(parsed.days || {}).forEach(k => {
+            try { oldStore.days.set(k, Buffer.from(parsed.days[k], 'base64')); } catch (e) { /* 坏块跳过 */ }
+        });
+        return repackTypeStore(oldStore, store);
+    }
+
+    // 旧格式：{ dkey: { sid: { subject: [typeIdx] } } }，读进来直接按新布局写位
+    Object.keys(parsed).forEach(dkey => {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dkey)) return;
+        const day = parsed[dkey];
+        if (!day || typeof day !== 'object') return;
+        Object.keys(day).forEach(sidKey => {
+            const sid = Number(sidKey);
+            if (!Number.isInteger(sid) || sid < 0) return;
+            const row = day[sidKey];
+            if (!row || typeof row !== 'object') return;
+            Object.keys(row).forEach(subjKey => {
+                const subj = Number(subjKey);
+                const list = row[subjKey];
+                if (!Number.isInteger(subj) || !Array.isArray(list)) return;
+                typeMark(store, dkey, sid, subj, list.map(Number));
+            });
+        });
+    });
+    return store;
+}
+
+async function saveTypeSets(classStore, store) {
+    if (!store || !store.days) {
+        await classStore.set(TYPE_STORE_KEY, '{}');
+        return;
+    }
+    const days = {};
+    store.days.forEach((buf, dkey) => {
+        days[dkey] = Buffer.from(buf).toString('base64');
+    });
+    await classStore.set(TYPE_STORE_KEY, JSON.stringify({
+        __v: TYPE_STORE_VERSION,
+        __w: store.widths || [],
+        __n: store.counts || [],
+        __s: store.students || 0,
+        days
+    }));
+}
+
+function typeSetFor(store, dkey, studentId, subjectId) {
+    if (!store || !store.days || !store.stride) return [];
+    const buf = store.days.get(dkey);
+    if (!buf) return [];
+    const w = (store.widths && store.widths[subjectId]) || 0;
+    if (!w) return [];
+    const sid = Number(studentId);
+    if (!Number.isInteger(sid) || sid < 0) return [];
+    const base = sid * store.stride + store.prefix[subjectId];
+    if (base + w > buf.length) return [];
+
+    const limitW = w * 8;
+    const limit = Math.min((store.counts && store.counts[subjectId]) || limitW, limitW);
+    const out = [];
+    for (let i = 0; i < limit; i++) {
+        if ((buf[base + (i >> 3)] >> (i & 7)) & 1) out.push(i);
+    }
+    return out;
+}
+
+function typeMark(store, dkey, studentId, subjectId, idxs) {
+    if (!store || !store.stride) return;
+    const w = (store.widths && store.widths[subjectId]) || 0;
+    if (!w) return;
+    const sid = Number(studentId);
+    if (!Number.isInteger(sid) || sid < 0 || sid >= store.students) return;
+
+    const need = store.students * store.stride;
+    let buf = store.days.get(dkey);
+    if (!buf || buf.length !== need) {
+        const next = Buffer.alloc(need);
+        if (buf) buf.copy(next, 0, 0, Math.min(buf.length, need));
+        buf = next;
+        store.days.set(dkey, buf);
+    }
+
+    const base = sid * store.stride + store.prefix[subjectId];
+    const limitW = w * 8;
+    const limit = Math.min((store.counts && store.counts[subjectId]) || limitW, limitW);
+    (idxs || []).forEach(i => {
+        const t = Number(i);
+        if (!Number.isInteger(t) || t < 0 || t >= limit) return;
+        buf[base + (t >> 3)] |= (1 << (t & 7));
+    });
 }
 
 function requiredTotal(meta, studentCount, required) {

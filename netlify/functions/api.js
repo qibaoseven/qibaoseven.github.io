@@ -730,7 +730,7 @@ exports.handler = async (event) => {
                 try {
                     const result = await getHomeworkData(classStore, password);
                     if (result.exists) {
-                        const typeSets = await loadTypeSets(classStore);
+                        const typeSets = await loadTypeSets(classStore, meta, result.data[0] ? result.data[0].length : 0);
                         submitted = countSubmittedTyped(result.data, meta, typeSets, date, required);
                     }
                 } catch (e) {
