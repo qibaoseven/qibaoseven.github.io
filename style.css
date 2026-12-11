@@ -580,3 +580,36 @@ body {
     border-radius: 4px;
 }
 
+
+/* ========================================
+   v0.46.1 交互细节
+   ======================================== */
+
+/* 可点元素统一过渡，按下有回弹 */
+button, .btn, .nav-item, .tab, .card, .student-row {
+    transition: transform .12s ease, box-shadow .18s ease, background-color .18s ease;
+}
+button:active, .btn:active, .nav-item:active {
+    transform: scale(.97);
+}
+
+/* 输入框聚焦光圈，键盘操作也能看清焦点 */
+input:focus, select:focus, textarea:focus {
+    outline: none;
+    box-shadow: 0 0 0 3px rgba(255, 107, 74, .18);
+    border-color: #ff8f4e;
+}
+
+/* 滚动条瘦身，颜色跟主色 */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb {
+    background: rgba(255, 107, 74, .35);
+    border-radius: 6px;
+}
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 107, 74, .55); }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* 系统开了「减少动态效果」就别动画 */
+@media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+}
