@@ -446,6 +446,27 @@ function toObject(store) {
     return out;
 }
 
+// 扁平视图：每个学号取第一张卡，兼容还在读 { 学号: "AA:BB" } 的老客户端
+function toFlat(store) {
+    const out = {};
+    if (!store) return out;
+    for (let sid = 0; sid < store.students; sid++) {
+        outer:
+        for (let s = 0; s < store.counts.length; s++) {
+            for (let t = 0; t < store.counts[s]; t++) {
+                const b = uidAt(store, sid, s, t);
+                if (b) { out[String(sid)] = uidToHex(b); break outer; }
+            }
+        }
+    }
+    if (store.legacy) {
+        store.legacy.forEach((arr, sid) => {
+            if (!out[String(sid)]) out[String(sid)] = uidToHex(Buffer.from(arr));
+        });
+    }
+    return out;
+}
+
 function countUids(store) {
     if (!store) return 0;
     if (typeof store.count === 'number') return store.count;
@@ -555,6 +576,7 @@ module.exports = {
     findUid,
     putUid,
     toObject,
+    toFlat,
     countUids,
     buildIndex,
     getUuids,

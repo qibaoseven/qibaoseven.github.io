@@ -33,6 +33,7 @@ const {
     parseUid,
     loadUuids,
     toObject,
+    toFlat,
     countUids,
     findUid
 } = require('./uuids');
@@ -471,7 +472,8 @@ exports.handler = async (event) => {
             return handleResponse(200, {
                 class_id: classId,
                 count: countUids(store),
-                uuids: toObject(store)
+                uuids: toFlat(store),        // 兼容老客户端：{ 学号: "AA:BB" }
+                uuids3: toObject(store)      // 新三维：{ 学号: { 学科: { 种类: "AA:BB" } } }
             });
         }
 
