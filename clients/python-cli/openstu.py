@@ -21,6 +21,7 @@ import json
 import os
 import random
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta
@@ -76,22 +77,38 @@ class Api:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.server + path, data=data, method=method,
                                      headers=self._headers(auth))
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                raw = resp.read().decode("utf-8", "replace")
-                return json.loads(raw) if raw else {}
-        except urllib.error.HTTPError as e:
-            raw = e.read().decode("utf-8", "replace")
-            msg = f"HTTP {e.code}"
+        # 只重试幂等请求：GET 抖一下可以再来，POST 重发可能重复记一笔
+        retries = 2 if method == "GET" else 0
+        last = None
+        for attempt in range(retries + 1):
             try:
-                o = json.loads(raw)
-                if o.get("error"):
-                    msg += " · " + str(o["error"])
-            except Exception:
-                pass
-            raise SystemExit(msg)
-        except urllib.error.URLError as e:
-            raise SystemExit(f"连不上 {self.server}：{e.reason}")
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    raw = resp.read().decode("utf-8", "replace")
+                    return json.loads(raw) if raw else {}
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode("utf-8", "replace")
+                msg = f"HTTP {e.code}"
+                try:
+                    o = json.loads(raw)
+                    if o.get("error"):
+                        msg += " · " + str(o["error"])
+                except Exception:
+                    pass
+                raise SystemExit(msg)
+            except urllib.error.URLError as e:
+                last = e
+                if attempt < retries:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise SystemExit(f"连不上 {self.server}：{e.reason}")
+            except TimeoutError:
+                last = None
+                if attempt < retries:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise SystemExit(f"请求超时：{self.server}{path}")
+        if last:
+            raise SystemExit(f"连不上 {self.server}：{last.reason}")
 
     # ---- 班级数据 ----
     def data(self) -> dict:

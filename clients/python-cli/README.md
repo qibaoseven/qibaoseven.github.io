@@ -22,3 +22,7 @@ py openstu.py backup openstu-backup.json
 
 数据语义与 `backend/`（python/v0.46 服务端）和网页端一致：写操作都是「GET 整班 → 本地改 → POST 覆盖」，
 分数、金币、日志一起回写；抽奖周五 12:00 后开放，单抽 160 / 十连 1600，按 `rewards` 的 `probability` 加权。
+
+## 网络抖动
+
+GET 请求失败会自动重试 2 次（0.4s / 0.8s 退避）；POST 不重试——重复提交会多记一笔分数或金币。
