@@ -21,7 +21,16 @@ const UUID_KEY = 'uuids';           // 旧格式，只读兼容
 const UUID3_KEY = 'uuids3';         // 新格式，二进制
 const UID_LENGTH = 7;
 const UUFS_MAGIC = 'UUFS';
-const UUFS_VERSION = 1;
+
+// 版本槽：紧跟在 magic 之后，占 4 字节（第 5~8 字节）
+//   0xFFFFFFFF = V0, 0xFFFFFFFE = V1, 0xFFFFFFFD = V2 ... 依次递减
+// 读不到 FF 系列的版本字（或干脆没有 UUFS 头）→ 视为老 JSON，走迁移。
+const VER_BASE = 0xFFFFFFFF;
+const VER_FLOOR = 0xFFFFFFF0;      // 只认 FF 系列，最多到 V15
+const UUFS_VERSION = Number(process.env.UUFS_VERSION || 0);   // 当前程序认的版本
+
+function encodeVersion(v) { return (VER_BASE - v) >>> 0; }
+function decodeVersion(code) { return (VER_BASE - code) >>> 0; }
 
 /**
  * 学号规范化：接受数字或数字字符串，返回正整数；非法返回 null。
@@ -238,6 +247,40 @@ function repackStore(src, dst) {
 }
 
 /**
+ * 解析二进制体。
+ * 布局：UUFS | ver(4) | students(2) | nSubj(1) | counts[nSubj] | cells | nLegacy(2) | legacy[]
+ */
+function parseBinary(buf) {
+    let off = 8;                                   // magic(4) + ver(4)
+    const students = buf.readUInt16LE(off); off += 2;
+    const nSubj = buf.readUInt8(off); off += 1;
+    const counts = [];
+    for (let i = 0; i < nSubj; i++) counts.push(buf.readUInt8(off++));
+    const total = counts.reduce((a, b) => a + b, 0);
+
+    const cellBytes = students * total * UID_LENGTH;
+    const cells = buf.subarray(off, Math.min(off + cellBytes, buf.length));
+    off += cellBytes;
+
+    const legacy = new Map();
+    if (off + 2 <= buf.length) {
+        const n = buf.readUInt16LE(off); off += 2;
+        for (let i = 0; i < n && off + UID_LENGTH + 2 <= buf.length; i++) {
+            const sid = buf.readUInt16LE(off); off += 2;
+            legacy.set(sid, Array.from(buf.subarray(off, off + UID_LENGTH))); off += UID_LENGTH;
+        }
+    }
+
+    return { students, counts, total, cells, legacy };
+}
+
+function dbTooNew(fileVer) {
+    const err = new Error(`数据库太新了：文件是 V${fileVer}，本程序只认到 V${UUFS_VERSION}，请先升级程序`);
+    err.code = 'DB_TOO_NEW';
+    return err;
+}
+
+/**
  * 加载 UID 表。
  * @param {Object} classStore 存储桶
  * @param {Object|null} meta 作业元数据（取学科/种类数）
@@ -246,10 +289,7 @@ function repackStore(src, dst) {
 async function loadUuids(classStore, meta = null, students = 0) {
     const raw = await classStore.get(UUID3_KEY);
 
-    let savedStudents = 0;
-    let savedCounts = [];
-    let savedData = null;
-
+    let layout = null;
     if (raw) {
         let saved = null;
         try {
@@ -257,26 +297,32 @@ async function loadUuids(classStore, meta = null, students = 0) {
         } catch (e) {
             saved = null;
         }
-        if (saved && saved.length > 5 && saved.subarray(0, 4).toString() === UUFS_MAGIC) {
-            let off = 4 + 1;                       // magic + version
-            savedStudents = saved.readUInt16LE(off); off += 2;
-            const nSubj = saved.readUInt8(off); off += 1;
-            for (let i = 0; i < nSubj; i++) { savedCounts.push(saved.readUInt8(off)); off += 1; }
-            savedData = saved.subarray(off);
+
+        if (saved && saved.length >= 9 && saved.subarray(0, 4).toString() === UUFS_MAGIC) {
+            const code = saved.readUInt32BE(4);
+            // 只有 FF 系列才是我们的版本字；不是就当没版本，走 JSON 迁移
+            if (code >= VER_FLOOR) {
+                const fileVer = decodeVersion(code);
+                if (fileVer > UUFS_VERSION) throw dbTooNew(fileVer);
+                layout = parseBinary(saved);
+                layout.version = fileVer;
+            }
         }
     }
 
-    const counts = meta ? countsFromMeta(meta) : savedCounts;
-    const rows = students > 0 ? students : savedStudents;
+    const counts = meta ? countsFromMeta(meta) : (layout ? layout.counts : []);
+    const rows = students > 0 ? students : (layout ? layout.students : 0);
     const store = emptyStore(counts, rows);
 
-    if (savedData && savedData.length) {
-        const old = emptyStore(savedCounts, savedStudents);
-        old.buf = Buffer.from(savedData);
+    if (layout) {
+        const old = emptyStore(layout.counts, layout.students);
+        old.buf = Buffer.from(layout.cells);
         repackStore(old, store);
+        layout.legacy.forEach((arr, sid) => store.legacy.set(sid, arr));
     }
 
-    // 旧键 { 学号: [7 字节] }，只读
+    // 旧 JSON 键 { 学号: [7 字节] }：没进二进制的补进来
+    let jsonCount = 0;
     const legacyRaw = await classStore.get(UUID_KEY);
     if (legacyRaw) {
         try {
@@ -285,10 +331,19 @@ async function loadUuids(classStore, meta = null, students = 0) {
                 Object.keys(parsed).forEach(key => {
                     const sid = normalizeUuidStudentId(key);
                     const bytes = parseUid(parsed[key]);
-                    if (sid !== null && bytes) store.legacy.set(sid, Array.from(bytes));
+                    if (sid !== null && bytes) {
+                        jsonCount++;
+                        if (!store.legacy.has(sid)) store.legacy.set(sid, Array.from(bytes));
+                    }
                 });
             }
         } catch (e) { /* 坏数据忽略 */ }
+    }
+
+    // 没有二进制文件、但有 JSON 数据 → 迁移写入；旧版本二进制 → 就地升级
+    const needUpgrade = !!layout && layout.version < UUFS_VERSION;
+    if ((!layout && jsonCount > 0) || needUpgrade) {
+        await saveUuidsStore(classStore, store);
     }
 
     return store;
@@ -297,14 +352,24 @@ async function loadUuids(classStore, meta = null, students = 0) {
 async function saveUuidsStore(classStore, store) {
     if (!store) return;
     const nSubj = store.counts.length;
-    const header = Buffer.alloc(4 + 1 + 2 + 1 + nSubj);
+    const header = Buffer.alloc(8 + 2 + 1 + nSubj);
     let off = 0;
     header.write(UUFS_MAGIC, off, 4); off += 4;
-    header.writeUInt8(UUFS_VERSION, off); off += 1;
+    header.writeUInt32BE(encodeVersion(UUFS_VERSION), off); off += 4;
     header.writeUInt16LE(store.students, off); off += 2;
     header.writeUInt8(nSubj, off); off += 1;
     for (let i = 0; i < nSubj; i++) { header.writeUInt8(store.counts[i] & 0xFF, off); off += 1; }
-    await classStore.set(UUID3_KEY, Buffer.concat([header, store.buf]).toString('base64'));
+
+    const legacyArr = store.legacy ? Array.from(store.legacy.entries()) : [];
+    const tail = Buffer.alloc(2 + legacyArr.length * (2 + UID_LENGTH));
+    tail.writeUInt16LE(legacyArr.length, 0);
+    legacyArr.forEach(([sid, arr], i) => {
+        const base = 2 + i * (2 + UID_LENGTH);
+        tail.writeUInt16LE(Number(sid) & 0xFFFF, base);
+        Buffer.from(arr).copy(tail, base + 2);
+    });
+
+    await classStore.set(UUID3_KEY, Buffer.concat([header, store.buf, tail]).toString('base64'));
 }
 
 // ---------- 对外 ----------
