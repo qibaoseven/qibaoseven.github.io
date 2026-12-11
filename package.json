@@ -1,6 +1,6 @@
 {
   "name": "studentos",
-  "version": "0.46.0",
+  "version": "0.46.1",
   "private": true,
   "dependencies": {
     "@netlify/blobs": "^10.7.5"
