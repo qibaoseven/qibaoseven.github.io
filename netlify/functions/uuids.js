@@ -26,7 +26,7 @@ const UUFS_MAGIC = 'UUFS';
 //   0xFFFFFFFF = V0, 0xFFFFFFFE = V1, 0xFFFFFFFD = V2 ... 依次递减
 // 读不到 FF 系列的版本字（或干脆没有 UUFS 头）→ 视为老 JSON，走迁移。
 const VER_BASE = 0xFFFFFFFF;
-const VER_FLOOR = 0xFFFFFFF0;      // 只认 FF 系列，最多到 V15
+const VER_HI = 0xFFFF;             // 高 16 位必须是 FF：版本空间 0xFFFF0000~0xFFFFFFFF，共 65536 个
 const UUFS_VERSION = Number(process.env.UUFS_VERSION || 0);   // 当前程序认的版本
 
 function encodeVersion(v) { return (VER_BASE - v) >>> 0; }
@@ -301,7 +301,7 @@ async function loadUuids(classStore, meta = null, students = 0) {
         if (saved && saved.length >= 9 && saved.subarray(0, 4).toString() === UUFS_MAGIC) {
             const code = saved.readUInt32BE(4);
             // 只有 FF 系列才是我们的版本字；不是就当没版本，走 JSON 迁移
-            if (code >= VER_FLOOR) {
+            if ((code >>> 16) === VER_HI) {
                 const fileVer = decodeVersion(code);
                 if (fileVer > UUFS_VERSION) throw dbTooNew(fileVer);
                 layout = parseBinary(saved);
