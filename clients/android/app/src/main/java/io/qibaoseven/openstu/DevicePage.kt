@@ -3,8 +3,11 @@ package io.qibaoseven.openstu
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.getValue
@@ -45,6 +48,7 @@ class DeviceViewModel : ViewModel() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DevicePage(
     store: Store,
@@ -59,15 +63,26 @@ fun DevicePage(
     var studentIndex by remember { mutableIntStateOf(0) }
     var subjectIndex by remember { mutableIntStateOf(0) }
 
-    Column(
-        Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Row {
-            Text("设备管理", style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = onBack) { Text("返回") }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("设备管理") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                }
+            )
         }
+    ) { pad ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(pad)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
 
         // ---- 刷录 ----
         ElevatedCard {
@@ -157,6 +172,7 @@ fun DevicePage(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        }
     }
 }
 

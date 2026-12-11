@@ -12,7 +12,7 @@ android {
         minSdk = 24
         targetSdk = 34
         versionCode = 46
-        versionName = "0.46"
+        versionName = "0.46.1"
     }
 
     buildFeatures { compose = true }

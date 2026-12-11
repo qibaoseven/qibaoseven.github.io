@@ -1,23 +1,35 @@
 package io.qibaoseven.openstu
 
 import android.content.Context
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.*
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -112,6 +124,11 @@ class MainViewModel : ViewModel() {
 
 // ============================ 界面 ============================
 
+/**
+ * 配置页：一个卡片装三行输入，下面两个按钮一主一次。
+ * 之前三个按钮平铺、输入框之间只有 10dp，手指容易点错。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConfigScreen(store: Store, onDone: () -> Unit) {
     var server by remember { mutableStateOf(store.server) }
@@ -119,132 +136,262 @@ fun ConfigScreen(store: Store, onDone: () -> Unit) {
     var password by remember { mutableStateOf(store.password) }
     var classes by remember { mutableStateOf<List<ClassInfo>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState())) {
-        Text("连接班级", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(6.dp))
-        Text("填服务器、班级 ID 和密码；点“拉取班级列表”可以按名字核对 ID。",
-            style = MaterialTheme.typography.bodySmall)
+    Scaffold { pad ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(pad)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+        ) {
+            Spacer(Modifier.height(24.dp))
+            Text("OpenStu", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
+            Text(
+                "作业登记 · 手机端",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(Modifier.height(24.dp))
 
-        Spacer(Modifier.height(16.dp))
-        OutlinedTextField(server, { server = it }, label = { Text("服务器") }, singleLine = true,
-            modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(classId, { classId = it }, label = { Text("班级 ID") }, singleLine = true,
-            modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            modifier = Modifier.fillMaxWidth())
-
-        Spacer(Modifier.height(14.dp))
-        Row {
-            Button(onClick = {
-                Api.server = server
-                scope.launch {
-                    when (val r = withContext(Dispatchers.IO) { Api.classes() }) {
-                        is Result.Ok -> { classes = r.value; error = null }
-                        is Result.Err -> error = r.message
-                    }
-                }
-            }) { Text("拉取班级列表") }
-            Spacer(Modifier.width(10.dp))
-            Button(onClick = {
-                store.server = server.trim()
-                store.classId = classId.trim()
-                store.password = password
-                store.applyToApi()
-                onDone()
-            }) { Text("保存并进入") }
-        }
-
-        if (classes.isNotEmpty()) {
-            Spacer(Modifier.height(16.dp))
-            Text("服务器上的班级", fontWeight = FontWeight.Medium)
-            classes.forEach { c ->
-                TextButton(onClick = { classId = c.id }) {
-                    Text("${c.name}  ·  ${c.id}")
+            ElevatedCard(shape = RoundedCornerShape(20.dp)) {
+                Column(Modifier.padding(16.dp)) {
+                    OutlinedTextField(
+                        value = server, onValueChange = { server = it },
+                        label = { Text("服务器") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = classId, onValueChange = { classId = it },
+                        label = { Text("班级 ID") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = password, onValueChange = { password = it },
+                        label = { Text("密码") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
-        }
-        error?.let {
-            Spacer(Modifier.height(12.dp))
-            Text(it, color = MaterialTheme.colorScheme.error)
+
+            Spacer(Modifier.height(16.dp))
+            Button(
+                onClick = {
+                    store.server = server.trim()
+                    store.classId = classId.trim()
+                    store.password = password
+                    store.applyToApi()
+                    onDone()
+                },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().height(50.dp)
+            ) { Text("保存并进入", style = MaterialTheme.typography.titleSmall) }
+
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = {
+                    Api.server = server.trim()
+                    loading = true
+                    scope.launch {
+                        when (val r = withContext(Dispatchers.IO) { Api.classes() }) {
+                            is Result.Ok -> { classes = r.value; error = null }
+                            is Result.Err -> error = r.message
+                        }
+                        loading = false
+                    }
+                },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (loading) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text("拉取班级列表核对 ID")
+            }
+
+            if (classes.isNotEmpty()) {
+                Spacer(Modifier.height(20.dp))
+                Text("服务器上的班级", fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.height(6.dp))
+                classes.forEach { c ->
+                    Surface(
+                        onClick = { classId = c.id },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .5f),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
+                    ) {
+                        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                            Text(c.name, fontWeight = FontWeight.Medium)
+                            Text(c.id, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+
+            error?.let {
+                Spacer(Modifier.height(12.dp))
+                Text(it, color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            Spacer(Modifier.height(24.dp))
         }
     }
 }
 
+/** 顶部统计卡片：大数字 + 圆环 + 分科 chip */
+@Composable
+private fun ProgressCard(req: RequiredToday, vm: MainViewModel) {
+    val p = if (req.total > 0) req.submitted.toFloat() / req.total else 0f
+    ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("今日已交", style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text("${req.submitted}", style = MaterialTheme.typography.displaySmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary)
+                        Text(" / ${req.total}", style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 6.dp))
+                    }
+                }
+                Box(contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        progress = { p },
+                        modifier = Modifier.size(64.dp),
+                        strokeWidth = 7.dp,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                    Text("${(p * 100).toInt()}%", style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                req.subjects.forEach { s ->
+                    AssistChip(
+                        onClick = {},
+                        label = { Text(vm.subjectName(s), style = MaterialTheme.typography.labelSmall) },
+                        shape = RoundedCornerShape(50),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 主界面：顶栏（班级 + 刷新）、进度卡、搜索框、学生列表、底部导航。
+ * 原来顶部挤了四个 TextButton，窄屏上标题会被压成两行。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(store: Store, vm: MainViewModel, onConfig: () -> Unit, onDevice: () -> Unit = {}, onMore: () -> Unit = {}) {
     val state = vm.state
     LaunchedEffect(Unit) { vm.refresh(store) }
 
     var target by remember { mutableStateOf<Student?>(null) }
+    var query by remember { mutableStateOf("") }
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(store.classId, fontWeight = FontWeight.Bold)
-                Text(state.required?.let { "${it.date} · 应交 ${it.subjects.size} 科" } ?: "未加载",
-                    style = MaterialTheme.typography.bodySmall)
-            }
-            TextButton(onClick = onMore) { Text("更多") }
-            TextButton(onClick = onDevice) { Text("设备") }
-            TextButton(onClick = onConfig) { Text("设置") }
-            Button(onClick = { vm.refresh(store) }, enabled = !state.loading) { Text("刷新") }
-        }
-
-        val req = state.required
-        if (req != null) {
-            Spacer(Modifier.height(10.dp))
-            LinearProgressIndicator(
-                progress = if (req.total > 0) req.submitted.toFloat() / req.total else 0f,
-                modifier = Modifier.fillMaxWidth()
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(store.classId, style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold)
+                        Text(
+                            state.required?.let { "${it.date} · 应交 ${it.subjects.size} 科" }
+                                ?: if (state.loading) "加载中…" else "下拉刷新试试",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.refresh(store) }, enabled = !state.loading) {
+                        if (state.loading) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                        }
+                    }
+                    IconButton(onClick = onConfig) {
+                        Icon(Icons.Filled.Settings, contentDescription = "设置")
+                    }
+                }
             )
-            Text("已交 ${req.submitted}/${req.total}", style = MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.height(8.dp))
-            Row {
-                req.subjects.forEach { s ->
-                    SuggestionChip(onClick = {}, label = { Text(vm.subjectName(s)) },
-                        modifier = Modifier.padding(end = 6.dp))
+        },
+        bottomBar = {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                NavigationBarItem(
+                    selected = true, onClick = {},
+                    icon = { Icon(Icons.Filled.Home, null) }, label = { Text("今日") })
+                NavigationBarItem(
+                    selected = false, onClick = onDevice,
+                    icon = { Icon(Icons.Filled.Devices, null) }, label = { Text("设备") })
+                NavigationBarItem(
+                    selected = false, onClick = onMore,
+                    icon = { Icon(Icons.Filled.MoreHoriz, null) }, label = { Text("更多") })
+            }
+        }
+    ) { pad ->
+        Column(Modifier.fillMaxSize().padding(pad)) {
+            state.required?.let { req ->
+                ProgressCard(req, vm)
+                Spacer(Modifier.height(4.dp))
+            }
+
+            OutlinedTextField(
+                value = query, onValueChange = { query = it },
+                placeholder = { Text("搜学号或姓名") },
+                leadingIcon = { Icon(Icons.Filled.Search, null) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+            )
+
+            state.message?.let {
+                Text(it, color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp))
+            }
+
+            val shown = state.roster.filter {
+                query.isBlank() || it.name.contains(query, true) || it.id.toString().contains(query)
+            }
+
+            if (shown.isEmpty() && !state.loading) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("没有匹配的学生", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(4.dp))
+                        Text("检查班级 ID 或者刷新一下",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
-        }
 
-        state.message?.let {
-            Spacer(Modifier.height(8.dp))
-            Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
-        }
-
-        Spacer(Modifier.height(8.dp))
-        Divider()
-        Spacer(Modifier.height(4.dp))
-
-        LazyColumn(Modifier.fillMaxSize()) {
-            items(state.roster) { st ->
-                val marks = state.marks[st.id] ?: emptyMap()
-                val doneCount = req?.subjects?.count { marks[it] == true } ?: 0
-                ListItem(
-                    headlineContent = { Text("${st.id}  ${st.name}") },
-                    supportingContent = {
-                        Text(
-                            req?.subjects?.joinToString("  ") { s ->
-                                val name = vm.subjectName(s)
-                                if (marks[s] == true) "$name ✓" else name
-                            } ?: "",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    },
-                    trailingContent = {
-                        Text("$doneCount/${req?.subjects?.size ?: 0}",
-                            color = if (doneCount == (req?.subjects?.size ?: 0)) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant)
-                    },
-                    modifier = Modifier.clickable { target = st }
-                )
-                Divider()
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                items(shown, key = { it.id }) { st ->
+                    StudentRow(st, state, vm) { target = st }
+                }
             }
         }
     }
@@ -253,22 +400,117 @@ fun MainScreen(store: Store, vm: MainViewModel, onConfig: () -> Unit, onDevice: 
     if (t != null) {
         AlertDialog(
             onDismissRequest = { target = null },
-            title = { Text("${t.id} ${t.name} · 登记") },
+            title = { Text("${t.id} ${t.name}") },
             text = {
                 Column {
-                    Text("选择要标记为已交的科目：")
-                    Spacer(Modifier.height(8.dp))
-                    state.required?.subjects?.forEach { s: Int ->
+                    Text("点一门课记为已交；已交的科目会置灰。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(12.dp))
+                    state.required?.subjects?.forEach { s ->
                         val already = state.marks[t.id]?.get(s) == true
-                        OutlinedButton(
-                            onClick = { target = null; vm.submit(store, t, s) },
+                        val name = vm.subjectName(s)
+                        Surface(
+                            onClick = { if (!already) { target = null; vm.submit(store, t, s) } },
                             enabled = !already,
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (already) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .5f)
+                                    else MaterialTheme.colorScheme.primaryContainer.copy(alpha = .6f),
                             modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
-                        ) { Text(vm.subjectName(s) + if (already) "（已交）" else "") }
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(name, modifier = Modifier.weight(1f),
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (already) MaterialTheme.colorScheme.onSurfaceVariant
+                                            else MaterialTheme.colorScheme.onPrimaryContainer)
+                                if (already) {
+                                    Icon(Icons.Filled.CheckCircle, null, Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { target = null }) { Text("取消") } }
+            confirmButton = { TextButton(onClick = { target = null }) { Text("关闭") } }
         )
+    }
+}
+
+/** 学生一行：圆形学号 + 姓名 + 科目进度条 + 完成度 */
+@Composable
+private fun StudentRow(st: Student, state: UiState, vm: MainViewModel, onClick: () -> Unit) {
+    val marks = state.marks[st.id] ?: emptyMap()
+    val subjects = state.required?.subjects ?: emptyList()
+    val done = subjects.count { marks[it] == true }
+    val all = subjects.isNotEmpty() && done == subjects.size
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                if (all) MaterialTheme.colorScheme.primaryContainer.copy(alpha = .45f)
+                else MaterialTheme.colorScheme.surface
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(42.dp)
+                .clip(CircleShape)
+                .background(
+                    if (all) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surfaceVariant
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                "${st.id}",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = if (all) MaterialTheme.colorScheme.onPrimary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(st.name, fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (subjects.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    subjects.forEach { s ->
+                        val ok = marks[s] == true
+                        Box(
+                            Modifier
+                                .size(width = 26.dp, height = 5.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    if (ok) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        if (all) {
+            Icon(Icons.Filled.CheckCircle, contentDescription = "全部已交",
+                tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+        } else {
+            Text(
+                if (subjects.isEmpty()) "—" else "$done/${subjects.size}",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }

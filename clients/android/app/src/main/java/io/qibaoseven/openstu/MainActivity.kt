@@ -18,7 +18,7 @@ class MainActivity : ComponentActivity() {
             val deviceVm: DeviceViewModel = viewModel()
             val moreVm: MoreViewModel = viewModel()
 
-            MaterialTheme {
+            OpenStuTheme {
                 Surface {
                     when (page) {
                         0 -> ConfigScreen(store) { page = 1 }
