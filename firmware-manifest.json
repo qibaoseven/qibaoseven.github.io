@@ -1,6 +1,6 @@
 {
   "name": "OpenStu 读卡固件 (NodeMCU v3 / ESP8266)",
-  "version": "0.46-hw4",
+  "version": "0.46.1",
   "new_install_prompt_erase": true,
   "builds": [
     {

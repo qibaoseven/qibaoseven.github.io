@@ -326,36 +326,52 @@ function applyBulk() {
 }
 
 // ---------- 提交 ----------
+let hwrSubmitting = false;
+
 async function submitRows() {
+    if (hwrSubmitting) return;                     // 防连点：一批没跑完不接受第二批
     const rows = hwrState.rows.filter(r => r.checked);
     if (!rows.length) { alert('没有勾选任何行'); return; }
     const bad = rows.filter(r => !r.sid);
     if (bad.length) { alert(`有 ${bad.length} 行没选学号，先补上再提交`); return; }
 
+    hwrSubmitting = true;
     let ok = 0, fail = 0;
-    for (const row of rows) {
-        const body = { student_id: row.sid, uid: row.uid };
-        if (row.subjectId !== '' && row.subjectId !== null) body.subject_id = row.subjectId;
-        if (row.typeId !== '' && row.typeId !== null) body.type_id = row.typeId;
-        try {
-            const r = await fetch(`${window.API_BASE || '/.netlify/functions/api'}/class/${window.currentClassId}/uuids/add`, {
-                method: 'POST',
-                headers: hwrHeaders(),
-                body: JSON.stringify(body)
-            });
-            const j = await r.json().catch(() => ({}));
-            if (r.ok) {
-                ok++;
-                row.status = '✅ 已绑定' + (body.subject_id !== undefined ? '（含登记）' : '');
-            } else {
+    const queue = rows.slice();
+
+    // 4 路并发：50 行从「串行 50 次往返」压到十几轮
+    const worker = async () => {
+        while (queue.length) {
+            const row = queue.shift();
+            const body = { student_id: row.sid, uid: row.uid };
+            if (row.subjectId !== '' && row.subjectId !== null) body.subject_id = row.subjectId;
+            if (row.typeId !== '' && row.typeId !== null) body.type_id = row.typeId;
+            try {
+                const r = await fetch(`${window.API_BASE || '/.netlify/functions/api'}/class/${window.currentClassId}/uuids/add`, {
+                    method: 'POST',
+                    headers: hwrHeaders(),
+                    body: JSON.stringify(body)
+                });
+                const j = await r.json().catch(() => ({}));
+                if (r.ok) {
+                    ok++;
+                    row.status = '✅ 已绑定' + (body.subject_id !== undefined ? '（含登记）' : '');
+                } else {
+                    fail++;
+                    row.status = '❌ ' + (j.error || ('HTTP ' + r.status));
+                }
+            } catch (e) {
                 fail++;
-                row.status = '❌ ' + (j.error || ('HTTP ' + r.status));
+                row.status = '❌ 网络失败';
             }
-        } catch (e) {
-            fail++;
-            row.status = '❌ 网络失败';
+            renderHardwareRows();
         }
-        renderHardwareRows();
+    };
+
+    try {
+        await Promise.all(Array.from({ length: Math.min(4, rows.length) }, worker));
+    } finally {
+        hwrSubmitting = false;
     }
     alert(`提交完成：成功 ${ok}，失败 ${fail}`);
 }

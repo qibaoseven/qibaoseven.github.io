@@ -1,5 +1,5 @@
 // ========================================
-// OpenStu v0.46
+// OpenStu v0.46.1
 // Author: github@qibaoseven, bilibili@七宝-Seven
 // ========================================
 // UUID 子系统 - 二进制三维表
@@ -176,6 +176,43 @@ function uidAt(store, sid, subject, type) {
 }
 
 /**
+ * 建 UID → 格子 的反查索引。刷卡是热路径，不能每次都扫 900 多个格子。
+ */
+function buildIndex(store) {
+    const idx = new Map();
+    let count = 0;
+
+    if (store.total) {
+        for (let sid = 0; sid < store.students; sid++) {
+            for (let s = 0; s < store.counts.length; s++) {
+                for (let t = 0; t < store.counts[s]; t++) {
+                    const off = (sid * store.total + store.prefix[s] + t) * UID_LENGTH;
+                    if (off + UID_LENGTH > store.buf.length) continue;
+                    const slice = store.buf.subarray(off, off + UID_LENGTH);
+                    let used = false;
+                    for (const b of slice) if (b !== 0) { used = true; break; }
+                    if (!used) continue;
+                    idx.set(compactHex(slice), { sid, subject: s, type: t, legacy: false });
+                    count++;
+                }
+            }
+        }
+    }
+
+    store.legacy.forEach((arr, sid) => {
+        const h = compactHex(arr);
+        if (!idx.has(h)) {
+            idx.set(h, { sid: Number(sid), subject: -1, type: -1, legacy: true });
+            count++;
+        }
+    });
+
+    store.index = idx;
+    store.count = count;
+    return store;
+}
+
+/**
  * 按 UID 反查格子，先查新表再查旧表。
  * @returns {{sid:number, subject:number, type:number, legacy:boolean}|null}
  */
@@ -184,6 +221,9 @@ function findUid(store, uid) {
     const bytes = parseUid(uid);
     if (!bytes) return null;
     const target = compactHex(bytes);
+
+    // 建过索引就是 O(1)，刷卡路径不再扫全表
+    if (store.index) return store.index.get(target) || null;
 
     if (store.total) {
         for (let sid = 0; sid < store.students; sid++) {
@@ -224,8 +264,15 @@ function putUid(store, sid, subject, type, uid) {
         throw new Error(`该 UID 已绑定 ${where}`);
     }
 
-    const added = !uidAt(store, sid, subject, type);
+    const prev = uidAt(store, sid, subject, type);
+    const added = !prev;
     bytes.copy(store.buf, off);
+
+    if (store.index) {
+        if (prev) store.index.delete(compactHex(prev));
+        store.index.set(compactHex(bytes), { sid, subject, type, legacy: false });
+        store.count = (store.count || 0) + (added ? 1 : 0);
+    }
     return { added, hex: uidToHex(bytes) };
 }
 
@@ -340,6 +387,8 @@ async function loadUuids(classStore, meta = null, students = 0) {
         } catch (e) { /* 坏数据忽略 */ }
     }
 
+    buildIndex(store);
+
     // 没有二进制文件、但有 JSON 数据 → 迁移写入；旧版本二进制 → 就地升级
     const needUpgrade = !!layout && layout.version < UUFS_VERSION;
     if ((!layout && jsonCount > 0) || needUpgrade) {
@@ -399,6 +448,7 @@ function toObject(store) {
 
 function countUids(store) {
     if (!store) return 0;
+    if (typeof store.count === 'number') return store.count;
     let n = store.legacy ? store.legacy.size : 0;
     if (store.total) {
         for (let sid = 0; sid < store.students; sid++) {
@@ -506,6 +556,7 @@ module.exports = {
     putUid,
     toObject,
     countUids,
+    buildIndex,
     getUuids,
     saveUuids,
     addUuid
