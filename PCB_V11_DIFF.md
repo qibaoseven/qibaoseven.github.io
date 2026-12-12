@@ -51,12 +51,18 @@
 
 **改了什么**
 - 新增 `#define POWER_HOLD_PIN 13`（`homework.ino:115`，仅 PCB 板型）。
-- `setup()` 最开头（`homework.ino:862-867`，在 `Serial.begin` / `screeninit` 之前）第一时间：
-  先 `digitalWrite(13, HIGH)` 写输出寄存器，再 `pinMode(13, OUTPUT)`，避免 `pinMode` 之后
-  短暂输出低电平把自锁打断。
-- 菜单 `Shutdown`（`homework.ino:799-808`）由原来的空壳改成真正关机：屏幕提示 1.2s 后
-  拉低 GPIO13，之后不再做任何耗时动作。旧的「恒显示 No power ctrl」分支在 PCB 板型下拆掉；
+- `setup()` 最开头（`homework.ino:866-867`，`#if` 块自 862 行起；在 `Serial.begin` /
+  `screeninit` 之前）第一时间：先 `digitalWrite(POWER_HOLD_PIN, HIGH)`（866 行）写输出寄存器，
+  再 `pinMode(POWER_HOLD_PIN, OUTPUT)`（867 行），避免 `pinMode` 之后短暂输出低电平把自锁打断。
+- 菜单 `Shutdown`（`homework.ino:803-804`，`#if` 块自 799 行起）由原来的空壳改成真正关机：
+  屏幕提示 1.2s 后拉低 GPIO13（803 行 `digitalWrite(..., LOW)`，804 行 `pinMode(..., OUTPUT)`），
+  之后不再做任何耗时动作。旧的「恒显示 No power ctrl」分支在 PCB 板型下拆掉；
   面包板 `#else` 仍保留原提示备查。
+
+**SPI 未初始化，自锁脚不被抢占**
+- PCB 构建下 RC522 驱动被 `CARD_READER_PN532` 宏排除，`SPI.begin()` 只出现在被排除的
+  `cardreader_rc522.h:36`，不参与编译（编译日志未链入 `SPI.cpp.o`）。SPI 总线未初始化，
+  面包板 RC522 的 MOSI=GPIO13 在本板不会被 SPI 复用，电源自锁脚不被抢占。
 
 **为什么 / 硬件依据**
 - 上电链条：USB-C → TP4056(U3) → BAT → F1(PTC) → BATP → Q1(AO3401 P-MOS) → VSYS →
@@ -192,16 +198,23 @@ USB-TTL（板上没有 USB-UART 桥，USB-C 只充电）。
 产物在仓库 worktree 之外：`/home/user/Doubao/chats/38457170842906370/.tmp/build-pcb/`，
 worktree 内只留源码与文档，`git status` 干净。
 
-| 布局 | FQBN / 优化 | 链接脚本 | IROM（flash 代码） | RAM 全局/静态 | 指令 RAM | `.bin` 字节 | OTA 上限 | 结论 |
-|---|---|---|---|---|---|---|---|---|
-| 1M64 | `esp8266:esp8266:generic:eesz=1M64`，`-Os -DMINI_UI` | `eagle.flash.1m64.ld` | 454,824 B | 39,224 / 80,192 B（48%） | IRAM 代码段 28,755 B；指令 RAM 61,523 / 65,536 B（93%） | **497,008 B** | 481,280 B | 编译通过（rc=0），IROM 在上限内，余 26,456 B |
-| 4M1M | `esp8266:esp8266:generic:eesz=4M1M`，`-Os` | `eagle.flash.4m1m.ld` | 454,824 B | 39,224 / 80,192 B（48%） | IRAM 代码段 28,755 B；指令 RAM 61,523 / 65,536 B（93%） | **497,008 B** | 1,044,480 B | 编译通过（rc=0），余量充足 |
+| 布局 | FQBN / 优化 | 链接脚本 | sketch 段长（链接脚本上限） | `.bin` 字节 | 余量（段长 − bin） | 结论 |
+|---|---|---|---|---|---|---|
+| 1M64 | `esp8266:esp8266:generic:eesz=1M64`，`-Os -DMINI_UI` | `eagle.flash.1m64.ld`（`irom0_0_seg len=0xe9ff0`） | **958,448 B** | **497,008 B** | **461,440 B** | 编译通过（rc=0）；无 OTA 暂存区，OTA 不可用（见风险 5） |
+| 4M1M | `esp8266:esp8266:generic:eesz=4M1M`，`-Os` | `eagle.flash.4m1m.ld`（`irom0_0_seg len=0xfeff0`） | **1,044,464 B** | **497,008 B** | **547,456 B** | 编译通过（rc=0）；预留 OTA 槽，余量充足 |
+
+附：RAM 全局/静态 39,224 / 80,192 B（48%）；指令 RAM 61,523 / 65,536 B（93%），IRAM 代码段 28,755 B；IROM（flash 代码段）454,824 B。
 
 说明：
-- 两个布局都真编出 `.bin`，链接阶段无 overflow / too big 报错。
-- 体积对比口径：OTA 上限对照的是 IROM（flash 代码段）；`.bin` 文件含镜像头与对齐填充，故大于 IROM。
-- `-DMINI_UI` 仍按工作流惯例传给 1M64 构建；当前源码里已无 `MINI_UI` 守卫分支（早前精简网页/
-  迷你格式化提交已把体积压下来），该宏目前为空操作，保留只是沿用既有 CI 姿势。
+- 两个布局都真编出 `.bin`，链接阶段无 overflow / too big 报错。体积对比口径：`.bin` 为实际烧录镜像，
+  与链接脚本 `irom0_0_seg` sketch 段长比较；IROM 是代码段统计值，`.bin` 另含镜像头与对齐填充。
+- **上限口径订正**：CI 注释里旧写的「1M64 OTA 上限 481,280 / 4M1M 1,044,480」与实际链接脚本不符，
+  已按 ld 订正为 958,448 / 1,044,464（481,280 是遗留数字，勿再引用）。
+- **MINI_UI 当前为空操作**：在基线 `1b2a96b` 上 `git grep MINI_UI` 零命中——精简网页的守卫分支在
+  v0.46.1 同步时已经丢了。两套 `.bin` 体积相同（497,008 B）但 md5 不同：
+  `1M64=9354eeb61f27ae5ae8ae5b99ebef0bcc`、`4M1M=b7658ea69608706e46ad2e4427807961`，
+  体积差为 0。`-DMINI_UI` 目前不产生任何代码裁剪，属面包板分支既有问题，本分支未重写网页，
+  建议后续单独处理（要么补回守卫、要么去掉这个 CI 宏）。
 - 编译日志：`build-pcb/build-1M64.log`、`build-pcb/build-4M1M.log`。
 
 产物绝对路径：
@@ -220,8 +233,13 @@ worktree 内只留源码与文档，`git status` 干净。
    长延时/阻塞初始化，可能自锁维持不住、整机掉电。关机拉低后不要再做耗时动作。
 4. **无板载 USB-UART 桥**：USB-C 只充电，烧录/看串口必须在 J2（3V3/GND/RXD/TXD/GPIO0）
    外接 USB-TTL；首次烧录要按住 GPIO0 键 + 复位进下载模式。
-5. **1M64 余量不大**：IROM 454,824 B，距 OTA 上限 481,280 B 仅余约 26.5KB；后续加功能
-   需重新评估 1M64 是否塞得下（必要时再压 `-Os` 或走 4M1M）。
+5. **1M64 布局无 OTA 暂存区，OTA 不可用；实机烧 4M1M**：
+   - 对照链接脚本：`1m64.ld` sketch 之后是 `empty @0x402E9FF0 (~4KB, 4,112B)`，只剩约 4KB，
+     放不下第二份约 497KB 的镜像；`4m1m.ld` 是 `empty @0x402FEFF0 (~2052KB, 2,101,264B)`，
+     这块预留区才是 OTA 第二槽。据链接脚本推断，1M64 布局下 Updater 无处落第二份镜像、
+     eboot 也无槽可切，OTA 升级不可用（此条据 ld 推断，需上板实测确认）。
+   - v11 的 U1 是 ESP-12F、BOM 为 4MB 模组，实机应当烧 **4M1M**；1M64 只是给 1MB 模组的
+     降级版，代价是放弃 OTA。烧录前先用 esptool `flash_id` 确认模组实际容量（见「待试产注意」）。
 
 ## 五、待用户 / 试产注意
 
@@ -231,6 +249,8 @@ worktree 内只留源码与文档，`git status` 干净。
 2. 三态指示灯（蓝/绿/红）只反映电源与充电状态，固件不能控制；需要「状态提示」一律走屏幕。
 3. 其余未在本次改动范围内的行为（NTP 10 分钟重授、30 分钟拉 required、AP 配网、OTA 10 分钟窗口、
    字库上电拉取等）保持面包板原逻辑不变。
+4. **先确认模组容量再选布局**：烧录前用 esptool 读 `flash_id` / 实际容量；4MB 模组走 4M1M（保留
+   OTA），仅 1MB 模组才走 1M64（且放弃 OTA）。不要在 4MB 板上误烧 1M64 镜像。
 
 ---
 
