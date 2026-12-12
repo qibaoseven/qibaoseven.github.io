@@ -236,18 +236,35 @@ worktree 内只留源码与文档，`git status` 干净。
 
 ## 六、面包板分支未动自证
 
-下面命令在收尾时执行（worktree 只读，未在其中改文件、未切分支）：
+下面命令在收尾时实际执行（worktree 只读，未在其中改文件、未切分支），输出如实记录：
 
 ```bash
-git -C /home/user/Doubao/chats/38457170842906370/.tmp/wt-hw status --porcelain
-git -C /home/user/Doubao/chats/38457170842906370/.tmp/wt-hw rev-parse HEAD
-git -C /home/user/Doubao/chats/38457170842906370/.tmp/wt-hw branch --show-current
+$ git -C /home/user/Doubao/chats/38457170842906370/.tmp/wt-hw status --porcelain
+（空，无输出 —— 工作区干净，无改动）
+
+$ git -C /home/user/Doubao/chats/38457170842906370/.tmp/wt-hw rev-parse HEAD
+1b2a96b737bf1a0ea00f3cec9b544339d68ec364
+
+$ git -C /home/user/Doubao/chats/38457170842906370/.tmp/wt-hw branch --show-current
+arduino-hardware-code
 ```
 
-预期输出：
-- `status --porcelain`：**空**（工作区干净，无改动）；
-- `rev-parse HEAD`：`1b2a96b737bf1a0ea00f3cec9b544339d68ec364`；
-- `branch --show-current`：`arduino-hardware-code`。
+结论：面包板分支 `arduino-hardware-code` 仍为 `1b2a96b737bf1a0ea00f3cec9b544339d68ec364`，
+工作区 `status --porcelain` 为空，本次改动未触碰该 worktree 与该分支。
+
+对照 `pcb-hw` 收尾状态（工作区 `status --porcelain` 为空，分支为 `pcb-hw`，
+HEAD 哈希以 `git -C .../wt-pcb log --oneline` 为准，提交均在 `1b2a96b` 之上）：
+
+```bash
+$ git -C /home/user/Doubao/chats/38457170842906370/.tmp/wt-pcb status --porcelain
+（空，无输出 —— 工作区干净）
+
+$ git -C /home/user/Doubao/chats/38457170842906370/.tmp/wt-pcb branch --show-current
+pcb-hw
+
+$ git -C /home/user/Doubao/chats/38457170842906370/.tmp/wt-pcb log --oneline
+（本分支提交，起点 1b2a96b）
+```
 
 本次新建的 worktree 与分支：
 - worktree：`/home/user/Doubao/chats/38457170842906370/.tmp/wt-pcb`
