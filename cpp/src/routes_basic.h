@@ -7,6 +7,7 @@
 #include <string>
 #include <regex>
 #include "src/core.h"
+#include "src/uuids.h"
 
 namespace osc {
 
@@ -246,28 +247,6 @@ inline Response routeClassPost(const Request& req, const AppState& st) {
 }
 
 // ---------- UID 字典 ----------
-// 读取并按学号数值升序整理的 uuids 映射
-inline json loadUuidsSorted(LocalStore& store) {
-  json rawObj = json::object();
-  auto raw = store.get("uuids");
-  if (raw && !raw->empty()) { try { rawObj = json::parse(*raw); } catch (...) { rawObj = json::object(); } }
-  if (!rawObj.is_object()) rawObj = json::object();
-
-  std::map<long long, json> byId;
-  for (auto it = rawObj.begin(); it != rawObj.end(); ++it) {
-    std::string k = it.key();
-    if (k.empty()) continue;
-    bool digits = true;
-    for (char c : k) if (!isdigit((unsigned char)c)) { digits = false; break; }
-    if (!digits) continue;
-    std::vector<int> uid7;
-    if (!parseUid(it.value(), uid7)) continue;
-    byId[atoll(k.c_str())] = uid7;
-  }
-  json out = json::object();
-  for (auto& kv : byId) out[std::to_string(kv.first)] = kv.second;
-  return out;
-}
 
 inline std::string compactDump(const json& j) { return j.dump(-1, ' ', false); }
 
@@ -282,11 +261,18 @@ inline Response routeUuidsGet(const Request& req, const AppState& st) {
   if (storedHash && !storedHash->empty() && *storedHash != passwordHash)
     return jsonError("密码错误", 401);
 
-  json uuids = loadUuidsSorted(store);
+  json meta = json::object();
+  auto metaRaw = store.get("homework_meta");
+  if (metaRaw && !metaRaw->empty()) { try { meta = json::parse(*metaRaw); } catch (...) {} }
+  UuidStore us;
+  std::string uerr;
+  if (!loadUuids(store, &meta, 0, us, uerr)) return jsonError(uerr, 400);
+
   json out;
   out["class_id"] = classId;
-  out["count"] = uuids.size();
-  out["uuids"] = uuids;
+  out["count"] = countUids(us);
+  out["uuids"] = uuidToFlat(us);      // 兼容老客户端：{ 学号: "AA:BB" }
+  out["uuids3"] = uuidToObject(us);   // 新三维：{ 学号: { 学科: { 种类: "AA:BB" } } }
   return jsonResponse(out);
 }
 
@@ -330,30 +316,36 @@ inline Response routeUuidsAdd(const Request& req, const AppState& st) {
   if (storedHash && !storedHash->empty() && *storedHash != passwordHash)
     return jsonError("密码错误", 401);
 
-  json uuids = loadUuidsSorted(store);
-  std::string sid = std::to_string(sidNum);
+  json meta = json::object();
+  auto metaRaw = store.get("homework_meta");
+  if (metaRaw && !metaRaw->empty()) { try { meta = json::parse(*metaRaw); } catch (...) {} }
+  int students = meta.value("studentCount", 0) + 1;
 
-  // 同一张卡不能绑两个学号
-  for (auto it = uuids.begin(); it != uuids.end(); ++it) {
-    if (it.key() == sid) continue;
-    std::vector<int> other;
-    if (parseUid(it.value(), other) && other == uid7)
-      return jsonError("该 UID 已绑定学号 " + it.key(), 400);
-  }
+  int subjectForBind = 0;
+  if (body.contains("subject_id") && body["subject_id"].is_number_integer())
+    subjectForBind = body["subject_id"].get<int>();
+  int typeForBind = 0;
+  if (body.contains("type_id") && body["type_id"].is_number_integer())
+    typeForBind = body["type_id"].get<int>();
+  else if (body.contains("homework_type") && body["homework_type"].is_number_integer())
+    typeForBind = body["homework_type"].get<int>();
+  if (subjectForBind < 0 || typeForBind < 0) return jsonError("无效的学科ID", 400);
 
-  bool added = !uuids.contains(sid);
-  uuids[sid] = uid7;
+  json bind;
+  std::string bindErr;
+  if (!addUuid(store, (int)sidNum, uidRaw, &meta, students, subjectForBind, typeForBind, bind, bindErr))
+    return jsonError(bindErr, 400);
+  bool added = bind.value("added", false);
+  json ordered = bind.value("uuids", json::object());
 
-  // 重新按学号数值升序落盘
-  std::map<long long, json> byId;
-  for (auto it = uuids.begin(); it != uuids.end(); ++it) byId[atoll(it.key().c_str())] = it.value();
-  json ordered = json::object();
-  for (auto& kv : byId) ordered[std::to_string(kv.first)] = kv.second;
-  store.set("uuids", compactDump(ordered));
-
-  // 可选：绑卡同时登记作业（学科 + 可选作业种类）
+  // 绑卡只管绑卡，不顺手把人记成已交。
+  // 三维绑卡必须传 subject_id/type_id，若沿用「传了就登记」，
+  // 老师一发卡就等于替学生交了作业，刷卡反而提示「之前就交过了」。
+  // 想同时登记的调用方显式传 submit: true。
+  bool alsoSubmit = (body.contains("submit") && body["submit"].is_boolean() && body["submit"].get<bool>())
+                 || (body.contains("also_submit") && body["also_submit"].is_boolean() && body["also_submit"].get<bool>());
   json submission = json(nullptr);
-  if (body.contains("subject_id") && !body["subject_id"].is_null()) {
+  if (alsoSubmit && body.contains("subject_id") && !body["subject_id"].is_null()) {
     int subjectId = -1;
     if (body["subject_id"].is_number_integer()) subjectId = body["subject_id"].get<int>();
     else if (body["subject_id"].is_string()) {
@@ -386,7 +378,7 @@ inline Response routeUuidsAdd(const Request& req, const AppState& st) {
   out["message"] = added ? "已追加" : "已更新";
   out["class_id"] = classId;
   out["added"] = added;
-  out["count"] = ordered.size();
+  out["count"] = bind.value("count", 0);
   out["uuids"] = ordered;
   out["submission"] = submission;
   return jsonResponse(out);
@@ -410,30 +402,15 @@ inline Response routeUuidsPost(const Request& req, const AppState& st) {
   if (storedHash && !storedHash->empty() && *storedHash != passwordHash)
     return jsonError("密码错误", 401);
 
-  std::map<long long, json> byId;
-  std::set<std::string> seenUids;
-  for (auto it = mapping.begin(); it != mapping.end(); ++it) {
-    std::string sid = it.key();
-    bool digits = !sid.empty();
-    for (char c : sid) if (!isdigit((unsigned char)c)) { digits = false; break; }
-    if (!digits) return jsonError("非法学号: " + sid, 400);
-    std::vector<int> uid7;
-    if (!parseUid(it.value(), uid7))
-      return jsonError("学号 " + std::to_string(atoll(sid.c_str())) + " 的 UID 非法（需要 1~7 字节）", 400);
-    std::string key;
-    for (int b : uid7) key.push_back((char)b);
-    if (!seenUids.insert(key).second) return jsonError("存在重复的 UID，同一张卡不能绑定多个学号", 400);
-    byId[atoll(sid.c_str())] = uid7;
-  }
-
-  json outUuids = json::object();
-  for (auto& kv : byId) outUuids[std::to_string(kv.first)] = kv.second;
-  store.set("uuids", compactDump(outUuids));
+  json outUuids;
+  int count = 0;
+  std::string err;
+  if (!saveUuidsMap(store, mapping, outUuids, count, err)) return jsonError(err, 400);
 
   json out;
   out["message"] = "已保存";
   out["class_id"] = classId;
-  out["count"] = outUuids.size();
+  out["count"] = count;
   out["uuids"] = outUuids;
   return jsonResponse(out);
 }

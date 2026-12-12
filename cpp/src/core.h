@@ -286,51 +286,129 @@ inline json hwDateRange(const HwData& data) {
   return r;
 }
 
-// 当天应交的科目：明文小 JSON，key = homework_required
-inline std::map<std::string, std::vector<int>> requiredMap(LocalStore& store) {
-  std::map<std::string, std::vector<int>> out;
+// 应交作业项：明文小 JSON，key = homework_required
+// 「项」统一成 (科目, 种类)；种类为 -1 表示整科（兼容旧的纯科目号）
+struct ReqItem {
+  int subject = 0;
+  int type = -1;
+  bool operator==(const ReqItem& o) const { return subject == o.subject && type == o.type; }
+};
+
+inline std::map<std::string, json> requiredMap(LocalStore& store) {
+  std::map<std::string, json> out;
   auto raw = store.get("homework_required");
   if (!raw || raw->empty()) return out;
   try {
     json j = json::parse(*raw);
     if (!j.is_object()) return out;
-    for (auto it = j.begin(); it != j.end(); ++it) {
-      if (!it.value().is_array()) continue;
-      std::vector<int> v;
-      for (auto& x : it.value()) {
-        if (x.is_number()) v.push_back(x.get<int>());
-        else if (x.is_string()) {
-          try { v.push_back(std::stoi(x.get<std::string>())); } catch (...) {}
-        }
-      }
-      out[it.key()] = v;
-    }
+    for (auto it = j.begin(); it != j.end(); ++it)
+      if (it.value().is_array()) out[it.key()] = it.value();
   } catch (...) {}
   return out;
 }
 
-inline std::vector<int> requiredForDate(LocalStore& store, const std::string& date) {
+inline std::string trimStr(const std::string& s);
+
+inline bool normReqInt(const json& v, int& out) {
+  if (v.is_number_integer()) { out = v.get<int>(); return true; }
+  if (v.is_string()) {
+    try { out = std::stoi(trimStr(v.get<std::string>())); return true; } catch (...) { return false; }
+  }
+  return false;
+}
+
+inline bool normReqItem(const json& entry, ReqItem& out) {
+  if (entry.is_array()) {
+    if (entry.empty()) return false;
+    int s = 0;
+    if (!normReqInt(entry[0], s) || s < 0) return false;
+    int t = -1;
+    if (entry.size() > 1 && !entry[1].is_null()) {
+      if (entry[1].is_string() && trimStr(entry[1].get<std::string>()).empty()) {
+        out.subject = s; out.type = -1; return true;
+      }
+      int raw = 0;
+      if (!normReqInt(entry[1], raw) || raw < 0) return false;
+      t = raw;
+    }
+    out.subject = s; out.type = t; return true;
+  }
+  if (entry.is_object()) {
+    const json* sv = nullptr;
+    if (entry.contains("s")) sv = &entry["s"];
+    else if (entry.contains("subject")) sv = &entry["subject"];
+    else if (entry.contains("subject_id")) sv = &entry["subject_id"];
+    if (!sv) return false;
+    int s = 0;
+    if (!normReqInt(*sv, s) || s < 0) return false;
+    const json* tv = nullptr;
+    if (entry.contains("t")) tv = &entry["t"];
+    else if (entry.contains("type")) tv = &entry["type"];
+    else if (entry.contains("type_id")) tv = &entry["type_id"];
+    int t = -1;
+    if (tv && !tv->is_null()) {
+      if (tv->is_string() && trimStr(tv->get<std::string>()).empty()) {
+        out.subject = s; out.type = -1; return true;
+      }
+      int raw = 0;
+      if (!normReqInt(*tv, raw) || raw < 0) return false;
+      t = raw;
+    }
+    out.subject = s; out.type = t; return true;
+  }
+  int s = 0;
+  if (!normReqInt(entry, s) || s < 0) return false;
+  out.subject = s; out.type = -1; return true;
+}
+
+inline std::vector<ReqItem> normReqList(const json& items) {
+  std::vector<ReqItem> out;
+  if (!items.is_array()) return out;
+  for (const auto& entry : items) {
+    ReqItem it;
+    if (!normReqItem(entry, it)) continue;
+    if (std::find(out.begin(), out.end(), it) == out.end()) out.push_back(it);
+  }
+  return out;
+}
+
+inline json reqItemsToJson(const std::vector<ReqItem>& items) {
+  json arr = json::array();
+  for (const auto& it : items) {
+    json pair = json::array();
+    pair.push_back(it.subject);
+    if (it.type < 0) pair.push_back(nullptr);
+    else pair.push_back(it.type);
+    arr.push_back(pair);
+  }
+  return arr;
+}
+
+inline std::vector<int> reqSubjectsOf(const std::vector<ReqItem>& items) {
+  std::vector<int> out;
+  for (const auto& it : items)
+    if (std::find(out.begin(), out.end(), it.subject) == out.end()) out.push_back(it.subject);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+inline std::vector<ReqItem> requiredForDate(LocalStore& store, const std::string& date) {
   auto map = requiredMap(store);
   auto it = map.find(date);
   if (it == map.end()) return {};
-  return it->second;
+  return normReqList(it->second);
 }
 
-inline std::vector<int> setRequiredForDate(LocalStore& store, const std::string& date,
-                                           const std::vector<int>& subjects) {
+inline std::vector<ReqItem> setRequiredForDate(LocalStore& store, const std::string& date,
+                                               const json& items) {
   auto map = requiredMap(store);
-  std::vector<int> items;
-  for (int s : subjects) if (s >= 0 && std::find(items.begin(), items.end(), s) == items.end()) items.push_back(s);
-  if (!items.empty()) {
-    std::sort(items.begin(), items.end());
-    map[date] = items;
-  } else {
-    map.erase(date);
-  }
+  std::vector<ReqItem> list = normReqList(items);
+  if (!list.empty()) map[date] = reqItemsToJson(list);
+  else map.erase(date);
   json j = json::object();
   for (auto& kv : map) j[kv.first] = kv.second;
   store.set("homework_required", j.dump(-1, ' ', false));
-  return items;
+  return list;
 }
 
 inline int countSubmitted(const HwData& data, const Date& date, const std::vector<int>& required) {
@@ -350,12 +428,12 @@ inline int countSubmitted(const HwData& data, const Date& date, const std::vecto
 }
 
 // ========================================
-// 作业种类（第四维，侧车存储）
-// ----------------------------------------
-// 主数据仍是 [天][学生][学科] 一 bit，不动老格式；
-// 种类单独存明文 JSON（键 homework_types）：
-//   { "2026-11-27": { "23": { "0": [0,2] } } }
-// 学科 bit = 该科所有种类都交齐才置 1。
+// 作业种类（第四维）：分科定宽位图，与 JS / Python / Rust 逐字节一致
+// widths[s] = ceil(该科种类数 / 8)；prefix[s] = sum(widths[0..s-1])；stride = sum(widths)
+// 偏移 = sid * stride + prefix[subject]；格内第 i 种 = bit (i & 7)，落在 byte (i >> 3)
+// 存储（键 homework_types，明文 JSON）：
+//   { "__v": 2, "__w": [...], "__n": [...], "__s": 52, "days": { dkey: base64 } }
+// 兼容旧格式 { dkey: { sid: { subject: [typeIdx] } } }，读取时自动转换。
 // ========================================
 inline std::string trimStr(const std::string& s) {
   size_t b = s.find_first_not_of(" \t\r\n");
@@ -381,69 +459,276 @@ inline std::vector<std::string> typesOf(const json& meta, int subject) {
   return out;
 }
 
-inline json loadTypeSets(LocalStore& store) {
-  auto raw = store.get("homework_types");
-  if (!raw || raw->empty()) return json::object();
-  try {
-    json v = json::parse(*raw);
-    return v.is_object() ? v : json::object();
-  } catch (...) {
-    return json::object();
+struct TypeStore {
+  std::vector<int> widths;
+  std::vector<int> counts;
+  std::vector<int> prefix;
+  int stride = 0;
+  int students = 0;
+  std::map<std::string, std::vector<uint8_t>> days;
+};
+
+inline void typeWidthsFromMeta(const json& meta, int subjectCount, std::vector<int>& widths,
+                               std::vector<int>& counts) {
+  widths.clear(); counts.clear();
+  for (int s = 0; s < subjectCount; ++s) {
+    int c = (int)typesOf(meta, s).size();
+    counts.push_back(c);
+    widths.push_back(c == 0 ? 0 : (c + 7) / 8);
   }
 }
 
-inline void saveTypeSets(LocalStore& store, const json& v) {
-  store.set("homework_types", v.dump(-1, ' ', false));
+inline TypeStore emptyTypeStore(const std::vector<int>& widths, const std::vector<int>& counts,
+                                int students) {
+  TypeStore ts;
+  ts.widths = widths;
+  ts.counts = counts;
+  ts.prefix.assign(widths.size(), 0);
+  for (size_t i = 1; i < widths.size(); ++i) ts.prefix[i] = ts.prefix[i - 1] + widths[i - 1];
+  ts.stride = 0;
+  for (int w : widths) ts.stride += w;
+  ts.students = students > 0 ? students : 0;
+  return ts;
 }
 
-inline std::vector<int> typeSetFor(const json& root, const std::string& date, int sid, int subject) {
-  std::vector<int> out;
-  if (!root.is_object() || !root.contains(date)) return out;
-  const json& d = root[date];
-  if (!d.is_object()) return out;
-  std::string sidKey = std::to_string(sid);
-  if (!d.contains(sidKey)) return out;
-  const json& stu = d[sidKey];
-  if (!stu.is_object()) return out;
-  std::string subjKey = std::to_string(subject);
-  if (!stu.contains(subjKey)) return out;
-  const json& arr = stu[subjKey];
-  if (!arr.is_array()) return out;
-  for (const auto& x : arr) {
-    if (!x.is_number_integer()) continue;
-    int n = x.get<int>();
-    if (n >= 0 && std::find(out.begin(), out.end(), n) == out.end()) out.push_back(n);
+inline void repackTypeStore(TypeStore& src, TypeStore& dst) {
+  if (src.stride == 0) return;
+  if (src.widths == dst.widths && src.students == dst.students) { dst.days = src.days; return; }
+  int rows = std::min(src.students, dst.students);
+  for (auto& kv : src.days) {
+    std::vector<uint8_t> out((size_t)dst.students * (size_t)dst.stride, 0);
+    for (int sid = 0; sid < rows; ++sid) {
+      for (int sub = 0; sub < std::min((int)src.widths.size(), (int)dst.widths.size()); ++sub) {
+        int w = std::min(src.widths[sub], dst.widths[sub]);
+        if (w == 0) continue;
+        long from = (long)sid * src.stride + src.prefix[sub];
+        long to = (long)sid * dst.stride + dst.prefix[sub];
+        if (from + w > (long)kv.second.size()) continue;
+        std::copy(kv.second.begin() + from, kv.second.begin() + from + w, out.begin() + to);
+      }
+    }
+    dst.days[kv.first] = out;
+  }
+}
+
+inline std::vector<int> typeSetFor(const TypeStore& ts, const std::string& dkey, int sid, int subject);
+inline void typeMark(TypeStore& ts, const std::string& dkey, int sid, int subject,
+                     const std::vector<int>& idxs);
+
+inline TypeStore loadTypeSets(LocalStore& store, const json* meta, int students) {
+  auto raw = store.get("homework_types");
+  json parsed;
+  bool hasParsed = false;
+  if (raw && !raw->empty()) {
+    try {
+      parsed = json::parse(*raw);
+      hasParsed = parsed.is_object();
+    } catch (...) {}
+  }
+
+  std::vector<int> widths, counts;
+  if (meta) {
+    int n = meta->contains("subjectCount") && (*meta)["subjectCount"].is_number()
+                ? (*meta)["subjectCount"].get<int>() : 0;
+    typeWidthsFromMeta(*meta, n < 0 ? 0 : n, widths, counts);
+  } else if (hasParsed && parsed.contains("__w") && parsed["__w"].is_array()) {
+    for (const auto& x : parsed["__w"]) if (x.is_number_integer()) widths.push_back(x.get<int>());
+    if (parsed.contains("__n") && parsed["__n"].is_array()) {
+      for (const auto& x : parsed["__n"]) if (x.is_number_integer()) counts.push_back(x.get<int>());
+    } else {
+      for (int w : widths) counts.push_back(w * 8);
+    }
+  }
+
+  int rows = students > 0 ? students
+                          : (hasParsed && parsed.contains("__s") && parsed["__s"].is_number()
+                                 ? parsed["__s"].get<int>() : 0);
+  TypeStore out = emptyTypeStore(widths, counts, rows);
+  if (!hasParsed) return out;
+
+  // 新格式
+  if (parsed.contains("__v") && parsed["__v"].is_number_integer() && parsed["__v"].get<int>() == 2) {
+    std::vector<int> oldW, oldC;
+    if (parsed.contains("__w") && parsed["__w"].is_array())
+      for (const auto& x : parsed["__w"]) if (x.is_number_integer()) oldW.push_back(x.get<int>());
+    if (parsed.contains("__n") && parsed["__n"].is_array()) {
+      for (const auto& x : parsed["__n"]) if (x.is_number_integer()) oldC.push_back(x.get<int>());
+    } else {
+      for (int w : oldW) oldC.push_back(w * 8);
+    }
+    int oldRows = parsed.contains("__s") && parsed["__s"].is_number() ? parsed["__s"].get<int>() : rows;
+    TypeStore old = emptyTypeStore(oldW, oldC, oldRows);
+    if (parsed.contains("days") && parsed["days"].is_object()) {
+      for (auto it = parsed["days"].begin(); it != parsed["days"].end(); ++it) {
+        if (!it.value().is_string()) continue;
+        std::vector<uint8_t> bytes;
+        if (base64Decode(it.value().get<std::string>(), bytes)) old.days[it.key()] = bytes;
+      }
+    }
+    repackTypeStore(old, out);
+    return out;
+  }
+
+  // 旧格式：{ dkey: { sid: { subject: [typeIdx] } } }
+  for (auto it = parsed.begin(); it != parsed.end(); ++it) {
+    if (it.key().size() != 10 || !it.value().is_object()) continue;
+    for (auto dit = it.value().begin(); dit != it.value().end(); ++dit) {
+      bool digits = !dit.key().empty();
+      for (char c : dit.key()) if (!isdigit((unsigned char)c)) { digits = false; break; }
+      if (!digits || !dit.value().is_object()) continue;
+      int sid = atoi(dit.key().c_str());
+      if (sid < 0) continue;
+      for (auto sit = dit.value().begin(); sit != dit.value().end(); ++sit) {
+        bool sd = !sit.key().empty();
+        for (char c : sit.key()) if (!isdigit((unsigned char)c)) { sd = false; break; }
+        if (!sd || !sit.value().is_array()) continue;
+        int sub = atoi(sit.key().c_str());
+        std::vector<int> idxs;
+        for (const auto& x : sit.value()) if (x.is_number_integer()) idxs.push_back(x.get<int>());
+        typeMark(out, it.key(), sid, sub, idxs);
+      }
+    }
   }
   return out;
 }
 
-inline void typeMark(json& root, const std::string& date, int sid, int subject,
-                     const std::vector<int>& idxs) {
-  if (!root.is_object()) root = json::object();
-  if (!root.contains(date) || !root[date].is_object()) root[date] = json::object();
-  std::string sidKey = std::to_string(sid);
-  if (!root[date].contains(sidKey) || !root[date][sidKey].is_object())
-    root[date][sidKey] = json::object();
-  std::string subjKey = std::to_string(subject);
-
-  std::vector<int> marked = typeSetFor(root, date, sid, subject);
-  for (int i : idxs)
-    if (std::find(marked.begin(), marked.end(), i) == marked.end()) marked.push_back(i);
-  std::sort(marked.begin(), marked.end());
-  root[date][sidKey][subjKey] = marked;
+inline void saveTypeSets(LocalStore& store, const TypeStore& ts) {
+  json days = json::object();
+  for (auto& kv : ts.days) days[kv.first] = base64Encode(kv.second);
+  json v = json::object();
+  v["__v"] = 2;
+  v["__w"] = ts.widths;
+  v["__n"] = ts.counts;
+  v["__s"] = ts.students;
+  v["days"] = days;
+  store.set("homework_types", v.dump(-1, ' ', false));
 }
 
-inline int requiredTotal(const json& meta, int studentCount, const std::vector<int>& required) {
+// 取某天某生某科已交种类下标
+inline std::vector<int> typeSetFor(const TypeStore& ts, const std::string& dkey, int sid, int subject) {
+  std::vector<int> out;
+  if (ts.stride == 0) return out;
+  auto it = ts.days.find(dkey);
+  if (it == ts.days.end()) return out;
+  int w = subject < (int)ts.widths.size() ? ts.widths[subject] : 0;
+  if (w == 0 || sid < 0) return out;
+  long base = (long)sid * ts.stride + ts.prefix[subject];
+  if (base + w > (long)it->second.size()) return out;
+  int limitW = w * 8;
+  int limit = std::min(subject < (int)ts.counts.size() ? ts.counts[subject] : limitW, limitW);
+  for (int i = 0; i < limit; ++i)
+    if ((it->second[base + (i >> 3)] >> (i & 7)) & 1) out.push_back(i);
+  return out;
+}
+
+// 把种类下标写进位图（合并）
+inline void typeMark(TypeStore& ts, const std::string& dkey, int sid, int subject,
+                     const std::vector<int>& idxs) {
+  if (ts.stride == 0 || sid < 0 || sid >= ts.students) return;
+  int w = subject < (int)ts.widths.size() ? ts.widths[subject] : 0;
+  if (w == 0) return;
+  size_t need = (size_t)ts.students * (size_t)ts.stride;
+  auto& buf = ts.days[dkey];
+  if (buf.size() != need) {
+    std::vector<uint8_t> next(need, 0);
+    size_t n = std::min(buf.size(), need);
+    std::copy(buf.begin(), buf.begin() + n, next.begin());
+    buf = next;
+  }
+  long base = (long)sid * ts.stride + ts.prefix[subject];
+  int limitW = w * 8;
+  int limit = std::min(subject < (int)ts.counts.size() ? ts.counts[subject] : limitW, limitW);
+  for (int i : idxs) {
+    if (i < 0 || i >= limit) continue;
+    buf[base + (i >> 3)] |= (uint8_t)(1 << (i & 7));
+  }
+}
+
+// 布置作业时把选中作业项的已交位清掉（种类位单独存，不清会留下旧提交）
+inline int resetTypeBitsForDate(LocalStore& store, const json* meta, const std::string& date,
+                                const std::vector<ReqItem>& items, int students) {
+  if (items.empty()) return 0;
+  TypeStore ts = loadTypeSets(store, meta, students);
+  if (ts.stride == 0) return 0;
+  auto it = ts.days.find(date);
+  if (it == ts.days.end()) return 0;
+  auto& buf = it->second;
+  for (const auto& item : items) {
+    int subject = item.subject;
+    int w = subject < (int)ts.widths.size() ? ts.widths[subject] : 0;
+    if (w == 0) continue;
+    int limit = std::min(subject < (int)ts.counts.size() ? ts.counts[subject] : w * 8, w * 8);
+    for (int sid = 1; sid < ts.students; ++sid) {
+      long base = (long)sid * ts.stride + ts.prefix[subject];
+      if (item.type < 0) {
+        for (int t = 0; t < limit; ++t) buf[base + (t >> 3)] &= (uint8_t)~(1 << (t & 7));
+      } else if (item.type < limit) {
+        buf[base + (item.type >> 3)] &= (uint8_t)~(1 << (item.type & 7));
+      }
+    }
+  }
+  saveTypeSets(store, ts);
+  return (int)items.size();
+}
+
+// 某天应交条数 = 学生数 × Σ(每项计数；整科 = 该科种类数，未配种类算 1)
+inline int requiredTotal(const json& meta, int studentCount, const std::vector<ReqItem>& required) {
   int perStudent = 0;
-  for (int s : required) {
-    int n = (int)typesOf(meta, s).size();
+  for (const auto& item : required) {
+    if (item.type >= 0) { ++perStudent; continue; }
+    int n = (int)typesOf(meta, item.subject).size();
     perStudent += (n == 0 ? 1 : n);
   }
   return studentCount * perStudent;
 }
 
-inline int countSubmittedTyped(const HwData& data, const json& meta, const json& typeSets,
-                               const Date& date, const std::vector<int>& required) {
+// 已交条数（种类级；没配种类按学科 bit 算 1）
+// 某学生某一项作业（科目·种类）在指定日期是否已交。项级 UI 靠它精确置灰。
+inline bool itemSubmitted(const HwData& data, const json& meta, const TypeStore& typeSets,
+                          const Date& date, int sid, int subject, int typeId) {
+  if (data.empty()) return false;
+  int totalDays = (int)data.size();
+  Date from = addDays(todayLocal(), -(totalDays - 1));
+  int idx = daysBetween(date, from);
+  if (idx < 0 || idx >= totalDays) return false;
+  std::string dkey = isoDate(date);
+  const auto& day = data[idx];
+  const std::vector<int> empty;
+  const std::vector<int>& row = (sid >= 0 && sid < (int)day.size()) ? day[sid] : empty;
+  auto types = typesOf(meta, subject);
+  if (types.empty())
+    return subject >= 0 && subject < (int)row.size() && row[subject] == 1;
+  auto done = typeSetFor(typeSets, dkey, sid, subject);
+  // typeId < 0 = 这一科没细分种类，整科交齐才算这一项交了
+  if (typeId < 0) {
+    for (size_t i = 0; i < types.size(); ++i)
+      if (std::find(done.begin(), done.end(), (int)i) == done.end()) return false;
+    return true;
+  }
+  return std::find(done.begin(), done.end(), typeId) != done.end();
+}
+
+// 当天「每人每项」的已交矩阵：{ 学号: [与 items 一一对应的 bool] }
+inline json itemMarksForDate(const HwData& data, const json& meta, const TypeStore& typeSets,
+                             const Date& date, const std::vector<ReqItem>& items) {
+  json marks = json::object();
+  if (data.empty() || items.empty()) return marks;
+  int totalDays = (int)data.size();
+  Date from = addDays(todayLocal(), -(totalDays - 1));
+  int idx = daysBetween(date, from);
+  if (idx < 0 || idx >= totalDays) return marks;
+  const auto& day = data[idx];
+  for (size_t sid = 1; sid < day.size(); ++sid) {
+    json row = json::array();
+    for (const auto& it : items)
+      row.push_back(itemSubmitted(data, meta, typeSets, date, (int)sid, it.subject, it.type));
+    marks[std::to_string(sid)] = row;
+  }
+  return marks;
+}
+
+inline int countSubmittedTyped(const HwData& data, const json& meta, const TypeStore& typeSets,
+                               const Date& date, const std::vector<ReqItem>& required) {
   if (data.empty() || required.empty()) return 0;
   int totalDays = (int)data.size();
   Date from = addDays(todayLocal(), -(totalDays - 1));
@@ -453,17 +738,104 @@ inline int countSubmittedTyped(const HwData& data, const json& meta, const json&
   const auto& day = data[idx];
   int count = 0;
   for (size_t sid = 1; sid < day.size(); ++sid) {
-    for (int subject : required) {
-      auto types = typesOf(meta, subject);
+    for (const auto& item : required) {
+      auto types = typesOf(meta, item.subject);
       if (types.empty()) {
-        if (subject >= 0 && subject < (int)day[sid].size() && day[sid][subject] == 1) ++count;
+        if (item.subject >= 0 && item.subject < (int)day[sid].size() && day[sid][item.subject] == 1)
+          ++count;
       } else {
-        for (int i : typeSetFor(typeSets, dateKey, (int)sid, subject))
-          if (i < (int)types.size()) ++count;
+        auto done = typeSetFor(typeSets, dateKey, (int)sid, item.subject);
+        if (item.type < 0) {
+          for (int i : done) if (i < (int)types.size()) ++count;
+        } else if (std::find(done.begin(), done.end(), item.type) != done.end()) {
+          ++count;
+        }
       }
     }
   }
   return count;
+}
+
+// 北京时间的今天（UTC+8）：服务器可能是 UTC，直接用本地时间会差 8 小时
+inline std::string bjTodayKey() {
+  time_t now = time(nullptr);
+  now += 8 * 3600;
+  struct tm g;
+#if defined(_WIN32)
+  gmtime_s(&g, &now);
+#else
+  gmtime_r(&now, &g);
+#endif
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday);
+  return buf;
+}
+
+struct SwipeResult {
+  bool changed = false;
+  bool noRequired = false;
+  bool notRequired = false;
+  std::string date;
+  std::vector<ReqItem> items;
+};
+
+// 刷卡：卡本身绑死了「学号 + 科目 + 种类」，直接拿这一格去登记。
+// typeId < 0 表示这张卡只绑到科目，整科记 1。
+inline bool submitSwipe(LocalStore& store, const std::string& password, int sid, int subjectId,
+                        int typeId, SwipeResult& out, std::string& err) {
+  HwData data;
+  bool exists = false;
+  try { exists = hwLoad(store, password, data); }
+  catch (...) { err = "密码错误"; return false; }
+  if (!exists || data.empty() || data[0].empty() || data[0][0].empty()) {
+    err = "作业系统尚未初始化";
+    return false;
+  }
+
+  int day = (int)data.size() - 1;  // 最后一行 = 今天
+  int students = (int)data[day].size();
+  int subjects = (int)data[day][0].size();
+  if (sid <= 0 || sid >= students) { err = "无效的学生ID: " + std::to_string(sid); return false; }
+
+  out.date = bjTodayKey();
+  json meta = json::object();
+  auto metaRaw = store.get("homework_meta");
+  if (metaRaw && !metaRaw->empty()) { try { meta = json::parse(*metaRaw); } catch (...) {} }
+  out.items = requiredForDate(store, out.date);
+  if (out.items.empty()) { out.noRequired = true; return true; }
+
+  if (subjectId < 0 || subjectId >= subjects) { err = "这张卡绑的科目超出范围"; return false; }
+
+  bool hit = false;
+  for (const auto& it : out.items) {
+    if (it.subject != subjectId) continue;
+    if (typeId < 0 || it.type < 0 || it.type == typeId) { hit = true; break; }
+  }
+  if (!hit) { out.notRequired = true; return true; }
+
+  TypeStore typeSets = loadTypeSets(store, &meta, students);
+  auto subjectTypes = typesOf(meta, subjectId);
+  out.changed = false;
+
+  if (typeId < 0 || subjectTypes.empty()) {
+    out.changed = data[day][sid][subjectId] != 1;
+    data[day][sid][subjectId] = 1;
+  } else {
+    auto before = typeSetFor(typeSets, out.date, sid, subjectId);
+    out.changed = std::find(before.begin(), before.end(), typeId) == before.end();
+    if (out.changed) {
+      typeMark(typeSets, out.date, sid, subjectId, {typeId});
+      auto after = typeSetFor(typeSets, out.date, sid, subjectId);
+      bool allDone = true;
+      for (int i = 0; i < (int)subjectTypes.size(); ++i)
+        if (std::find(after.begin(), after.end(), i) == after.end()) { allDone = false; break; }
+      data[day][sid][subjectId] = allDone ? 1 : 0;
+    }
+  }
+
+  if (!hwSave(store, data, password)) { err = "保存失败"; return false; }
+  if (typeSets.stride > 0) saveTypeSets(store, typeSets);
+  return true;
 }
 
 // 登记一次提交：/homework/update 与 /uuids/add 共用
@@ -504,7 +876,7 @@ inline bool hwSubmit(LocalStore& store, const std::string& password, int sid, in
   if (metaRaw && !metaRaw->empty()) { try { meta = json::parse(*metaRaw); } catch (...) {} }
 
   auto subjectTypes = typesOf(meta, subjectId);
-  json typeSets = loadTypeSets(store);
+  TypeStore typeSets = loadTypeSets(store, &meta, actualStudents);
 
   bool wasSet = data[dayIndex][sid][subjectId] == 1;
   changed = !wasSet;
@@ -532,7 +904,7 @@ inline bool hwSubmit(LocalStore& store, const std::string& password, int sid, in
   }
 
   if (!hwSave(store, data, password)) { err = "保存失败"; return false; }
-  saveTypeSets(store, typeSets);
+  if (typeSets.stride > 0) saveTypeSets(store, typeSets);
   return true;
 }
 

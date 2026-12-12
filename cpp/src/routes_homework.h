@@ -1,6 +1,7 @@
 // 作业子系统路由（对应 python/v0.46 backend/api.py 的 homework 段）
 #pragma once
 #include "src/core.h"
+#include "src/uuids.h"
 
 namespace osc {
 
@@ -132,6 +133,56 @@ inline Response routeHomeworkStatus(const Request& req, const AppState& st) {
   return jsonResponse(out);
 }
 
+// GET /api/class/{id}/homework/items?date=YYYY-MM-DD
+// 当天「每人每项」的已交矩阵。项级 UI 靠它精确置灰，不能只看科目位。
+inline Response routeHomeworkItems(const Request& req, const AppState& st) {
+  std::string classId = getClassId(req.path);
+  if (classId.empty()) return jsonError("class not right", 401, "CLASS_NOT_RIGHT");
+
+  std::string dateParam = req.param("date");
+  std::string date = dateParam.empty() ? isoDate(todayLocal()) : dateParam;
+  Date parsed;
+  if (!parseDate(date, parsed)) return jsonError("无效的日期，应为 YYYY-MM-DD", 400);
+  date = isoDate(parsed);
+
+  std::string password = req.header("x-password");
+  std::string passwordHash = req.header("x-password-hash");
+  if (password.empty() || passwordHash.empty()) return jsonError("需要密码验证", 401);
+
+  LocalStore store = classStore(st, classId);
+  auto classData = store.get("data");
+  if (!classData || classData->empty())
+    return jsonError("class not right", 401, "CLASS_NOT_RIGHT");
+  auto storedHash = store.get("password_hash");
+  if (storedHash && !storedHash->empty() && *storedHash != passwordHash)
+    return jsonError("密码错误", 401, "BAD_PASSWORD");
+
+  json meta = json::object();
+  auto metaRaw = store.get("homework_meta");
+  if (metaRaw && !metaRaw->empty()) { try { meta = json::parse(*metaRaw); } catch (...) {} }
+
+  std::vector<ReqItem> items = requiredForDate(store, date);
+  json marks = json::object();
+  if (!items.empty()) {
+    HwData data;
+    if (hwLoad(store, password, data)) {
+      int students = data.empty() ? 0 : (int)data[0].size();
+      TypeStore typeSets = loadTypeSets(store, &meta, students);
+      marks = itemMarksForDate(data, meta, typeSets, parsed, items);
+    }
+  }
+
+  json out;
+  out["class_id"] = classId;
+  out["date"] = date;
+  out["items"] = reqItemsToJson(items);
+  out["subjectNames"] = meta.value("subjectNames", json::object());
+  out["types"] = meta.value("types", json::object());
+  out["studentCount"] = meta.value("studentCount", 0);
+  out["marks"] = marks;
+  return jsonResponse(out);
+}
+
 inline Response routeHomeworkRequired(const Request& req, const AppState& st) {
   std::string classId = getClassId(req.path);
   if (classId.empty()) return jsonError("class not right", 401, "CLASS_NOT_RIGHT");
@@ -159,29 +210,43 @@ inline Response routeHomeworkRequired(const Request& req, const AppState& st) {
   auto metaRaw = store.get("homework_meta");
   if (metaRaw && !metaRaw->empty()) { try { meta = json::parse(*metaRaw); } catch (...) {} }
 
-  std::vector<int> required = requiredForDate(store, date);
+  std::vector<ReqItem> items = requiredForDate(store, date);
+  // 设备只认科目号：把项级清单压成科目并集返回
+  std::vector<int> required = reqSubjectsOf(items);
+  int studentCount = meta.value("studentCount", 0);
 
   int submitted = 0;
-  if (!required.empty()) {
+  int itemsSubmitted = 0;
+  if (!items.empty()) {
     HwData data;
     try {
       if (hwLoad(store, password, data)) {
-        json typeSets = loadTypeSets(store);
-        submitted = countSubmittedTyped(data, meta, typeSets, parsed, required);
+        int students = data.empty() ? 0 : (int)data[0].size();
+        TypeStore typeSets = loadTypeSets(store, &meta, students);
+        itemsSubmitted = countSubmittedTyped(data, meta, typeSets, parsed, items);
+        // 设备那边一格 = "某学生的某科"，按格子数报
+        if (!data.empty()) {
+          const auto& lastDay = data.back();
+          for (const auto& row : lastDay)
+            for (int sub : required)
+              if (sub < (int)row.size() && row[sub] == 1) ++submitted;
+        }
       }
     } catch (...) { submitted = 0; }
   }
 
-  int studentCount = meta.value("studentCount", 0);
   json out;
   out["class_id"] = classId;
   out["date"] = date;
   out["required"] = required;
+  out["items"] = reqItemsToJson(items);
   out["subjectNames"] = meta.value("subjectNames", json::object());
   out["types"] = meta.value("types", json::object());
   out["studentCount"] = studentCount;
   out["submitted"] = submitted;
-  out["total"] = requiredTotal(meta, studentCount, required);
+  out["total"] = (int)required.size() * studentCount;
+  out["itemsTotal"] = requiredTotal(meta, studentCount, items);
+  out["itemsSubmitted"] = itemsSubmitted;
   return jsonResponse(out);
 }
 
@@ -203,12 +268,6 @@ inline Response routeHomeworkGet(const Request& req, const AppState& st) {
 
   json out = hwDateRange(data);
   out["data"] = data;
-  json meta = json::object();
-  auto metaRaw = store.get("homework_meta");
-  if (metaRaw && !metaRaw->empty()) { try { meta = json::parse(*metaRaw); } catch (...) {} }
-  out["types"] = meta.value("types", json::object());
-  out["typeData"] = loadTypeSets(store);
-  // 键顺序与 Python 不同无所谓，前端按字段取值
   return jsonResponse(out);
 }
 
@@ -317,9 +376,11 @@ inline Response routeHomeworkUpdate(const Request& req, const AppState& st) {
   std::string targetDate = body.value("target_date", "");
   json subjectRaw = body.contains("subject_id") ? body["subject_id"] : json();
 
-  if (sidRaw.is_null() && uidRaw.is_null())
+  bool isSwipe = sidRaw.is_null();
+  if (isSwipe && uidRaw.is_null())
     return jsonError("缺少学生标识: 需要 student_id 或 uid", 400);
-  if (targetDate.empty() || subjectRaw.is_null())
+  // 设备刷卡：日期一律取北京时间今天；网页按学号提交才需要 target_date
+  if (!isSwipe && (targetDate.empty() || subjectRaw.is_null()))
     return jsonError("缺少必要参数: target_date, subject_id", 400);
 
   std::string password = req.header("x-password");
@@ -336,19 +397,22 @@ inline Response routeHomeworkUpdate(const Request& req, const AppState& st) {
     return jsonError("密码错误", 401, "BAD_PASSWORD");
 
   int resolvedId = -1;
+  UuidHit cardHit;
+  bool hasCard = false;
   if (sidRaw.is_null()) {
     std::vector<int> uid7;
     if (!parseUid(uidRaw, uid7)) return jsonError("缺少或非法的 uid（1~7 字节）", 400);
 
-    json uuids = json::object();
-    auto raw = store.get("uuids");
-    if (raw && !raw->empty()) { try { uuids = json::parse(*raw); } catch (...) {} }
-    for (auto it = uuids.begin(); it != uuids.end(); ++it) {
-      std::vector<int> candidate;
-      if (!parseUid(it.value(), candidate)) continue;
-      if (candidate == uid7) { resolvedId = atoi(it.key().c_str()); break; }
-    }
-    if (resolvedId < 0) return jsonError("该 UID 尚未绑定学号", 404, "UID_NOT_BOUND");
+    json meta0 = json::object();
+    auto metaRaw0 = store.get("homework_meta");
+    if (metaRaw0 && !metaRaw0->empty()) { try { meta0 = json::parse(*metaRaw0); } catch (...) {} }
+    UuidStore us;
+    std::string uerr;
+    if (!loadUuids(store, &meta0, 0, us, uerr)) return jsonError(uerr, 400);
+    if (!findUid(us, uidRaw, cardHit))
+      return jsonError("该 UID 尚未绑定学号", 404, "UID_NOT_BOUND");
+    hasCard = true;
+    resolvedId = cardHit.sid;
   } else {
     if (sidRaw.is_string()) {
       std::string s = sidRaw.get<std::string>();
@@ -362,6 +426,50 @@ inline Response routeHomeworkUpdate(const Request& req, const AppState& st) {
     if (resolvedId <= 0) return jsonError("无效的学生ID", 400);
   }
 
+  // 刷卡路径：卡本身绑死了「学号 + 科目 + 种类」，直接拿这一格去登记
+  if (isSwipe) {
+    // 老卡只绑了学号（subject = -1），退回用请求里的科目、按整科记
+    int cardSubject = cardHit.subject >= 0 ? cardHit.subject
+                      : (subjectRaw.is_number_integer() ? subjectRaw.get<int>() : -1);
+    if (cardSubject < 0)
+      return jsonError("这张卡只绑了学号，没绑科目，请重新绑卡", 400);
+
+    SwipeResult swipe;
+    std::string serr;
+    if (!submitSwipe(store, password, resolvedId, cardSubject, cardHit.type, swipe, serr))
+      return jsonError(serr, 400);
+
+    if (swipe.noRequired) {
+      json out;
+      out["error"] = "今天没有布置作业";
+      out["code"] = "NO_HOMEWORK_TODAY";
+      out["target_date"] = swipe.date;
+      out["required"] = json::array();
+      out["items"] = json::array();
+      return jsonResponse(out, 409);
+    }
+    if (swipe.notRequired) {
+      json out;
+      out["error"] = "这一项今天不用交";
+      out["code"] = "ITEM_NOT_REQUIRED";
+      out["target_date"] = swipe.date;
+      out["subject_id"] = cardSubject;
+      out["type_id"] = cardHit.type >= 0 ? json(cardHit.type) : json(nullptr);
+      out["required"] = reqSubjectsOf(swipe.items);
+      out["items"] = reqItemsToJson(swipe.items);
+      return jsonResponse(out, 409);
+    }
+
+    json out;
+    out["message"] = swipe.changed ? "更新成功" : "这一项之前就交过了";
+    out["student_id"] = resolvedId;
+    out["target_date"] = swipe.date;
+    out["subject_id"] = cardSubject;
+    out["type_id"] = cardHit.type >= 0 ? json(cardHit.type) : json(nullptr);
+    out["changed"] = swipe.changed;
+    return jsonResponse(out);
+  }
+
   int subjectId;
   if (subjectRaw.is_number_integer()) subjectId = subjectRaw.get<int>();
   else if (subjectRaw.is_string()) {
@@ -370,14 +478,26 @@ inline Response routeHomeworkUpdate(const Request& req, const AppState& st) {
     }
   } else return jsonError("无效的学科ID", 400);
 
-  std::vector<int> required = requiredForDate(store, targetDate);
-  if (required.empty() || std::find(required.begin(), required.end(), subjectId) == required.end()) {
+  // 提交前先查「这一项作业要不要交」，不交就不写库（409）
+  std::vector<ReqItem> reqItems = requiredForDate(store, targetDate);
+  int rawTypeForCheck = -1;
+  if (body.contains("type_id") && body["type_id"].is_number_integer())
+    rawTypeForCheck = body["type_id"].get<int>();
+  else if (body.contains("homework_type") && body["homework_type"].is_number_integer())
+    rawTypeForCheck = body["homework_type"].get<int>();
+  bool allowed = false;
+  for (const auto& it : reqItems) {
+    if (it.subject != subjectId) continue;
+    if (rawTypeForCheck < 0 || it.type < 0 || it.type == rawTypeForCheck) { allowed = true; break; }
+  }
+  if (reqItems.empty() || !allowed) {
     json out;
     out["error"] = "not needed to send";
     out["code"] = "SUBJECT_NOT_REQUIRED";
     out["target_date"] = targetDate;
     out["subject_id"] = subjectId;
-    out["required"] = required;
+    out["required"] = reqSubjectsOf(reqItems);
+    out["items"] = reqItemsToJson(reqItems);
     return jsonResponse(out, 409);
   }
 
@@ -501,22 +621,28 @@ inline Response routeHomeworkDay(const Request& req, const AppState& st) {
 
   if (!hwSave(store, data, password)) return jsonError("保存失败", 500);
 
-  std::vector<int> required;
-  if (body.contains("required_subjects") && body["required_subjects"].is_array()) {
-    std::vector<int> req;
-    for (auto& x : body["required_subjects"]) {
-      if (x.is_number()) req.push_back(x.get<int>());
-      else if (x.is_string()) { try { req.push_back(std::stoi(x.get<std::string>())); } catch (...) {} }
-    }
-    required = setRequiredForDate(store, targetDate, req);
+  // required_items 优先，其次旧的 required_subjects（纯科目号）
+  std::vector<ReqItem> items;
+  const json* rawItems = nullptr;
+  if (body.contains("required_items")) rawItems = &body["required_items"];
+  else if (body.contains("required_subjects")) rawItems = &body["required_subjects"];
+  if (rawItems) {
+    items = setRequiredForDate(store, targetDate, *rawItems);
+    // 布置 = 这些项记为未交，种类位也要清，否则上一轮的提交会残留
+    json meta = json::object();
+    auto metaRaw = store.get("homework_meta");
+    if (metaRaw && !metaRaw->empty()) { try { meta = json::parse(*metaRaw); } catch (...) {} }
+    int students = meta.value("studentCount", 0);
+    resetTypeBitsForDate(store, &meta, targetDate, items, students);
   } else {
-    required = requiredForDate(store, targetDate);
+    items = requiredForDate(store, targetDate);
   }
 
   json out;
   out["message"] = "添加成功";
   out["target_date"] = targetDate;
-  out["required"] = required;
+  out["required"] = reqSubjectsOf(items);
+  out["items"] = reqItemsToJson(items);
   return jsonResponse(out);
 }
 

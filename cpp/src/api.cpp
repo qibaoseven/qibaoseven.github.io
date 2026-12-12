@@ -1,5 +1,6 @@
 // 路由分发：顺序严格照搬 Python 版的 includes 匹配
 #include "src/core.h"
+#include "src/uuids.h"
 #include "src/routes_basic.h"
 #include "src/routes_homework.h"
 #include "src/routes_journal.h"
@@ -54,9 +55,11 @@ Response handleApi(const Request& req, const AppState& st, bool& matched) {
     if (m == "GET" && has(p, "/api/class/") && has(p, "/homework/status")) return routeHomeworkStatus(req, st);
     if (m == "GET" && has(p, "/api/class/") && has(p, "/homework/required")) return routeHomeworkRequired(req, st);
 
+    if (m == "GET" && has(p, "/api/class/") && has(p, "/homework/items")) return routeHomeworkItems(req, st);
+
     if (m == "GET" && has(p, "/api/class/") && has(p, "/homework")
         && !has(p, "/meta") && !has(p, "/status") && !has(p, "/required")
-        && !has(p, "/student") && !has(p, "/raw"))
+        && !has(p, "/student") && !has(p, "/raw") && !has(p, "/items"))
       return routeHomeworkGet(req, st);
 
     if (m == "GET" && has(p, "/api/class/") && has(p, "/homework/raw") && !has(p, "/download"))
