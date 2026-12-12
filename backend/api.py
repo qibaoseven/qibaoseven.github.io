@@ -43,8 +43,12 @@ from homework import (
     count_submitted_typed,
     required_total,
     submit_homework,
+    submit_swipe,
+    bj_today_key,
+    reset_type_bits_for_date,
     load_type_sets,
     types_of,
+    item_marks_for_date,
     TYPES_KEY,
 )
 from journal import (
@@ -61,6 +65,11 @@ from uuids import (
     find_student_by_uid,
     parse_uid,
     normalize_uuid_student_id,
+    load_uuids,
+    find_uid,
+    to_object,
+    to_flat,
+    count_uids,
 )
 from netlify_compat import (
     derive_key, hash_password, encrypt_data, decrypt_data, extract_students,
@@ -458,16 +467,26 @@ def route_homework_required(path):
         return json_response({'error': '密码错误', 'code': 'BAD_PASSWORD'}, 401)
 
     meta = asyncio_run(get_homework_meta(class_store))
-    required = asyncio_run(get_required_for_date(class_store, date))
+    items = asyncio_run(get_required_for_date(class_store, date))
+    # 设备只认科目号：把项级清单压成科目并集返回
+    required = sorted({it[0] for it in items})
+    student_count = (meta or {}).get('studentCount', 0)
 
     submitted = 0
-    type_sets = {}
-    if required and meta:
+    items_submitted = 0
+    if items and meta:
         try:
             result = asyncio_run(get_homework_data(class_store, password))
             if result['exists']:
-                type_sets = asyncio_run(load_type_sets(class_store))
-                submitted = count_submitted_typed(result['data'], meta, type_sets, date, required)
+                students = len(result['data'][0]) if result['data'] else 0
+                type_sets = asyncio_run(load_type_sets(class_store, meta, students))
+                items_submitted = count_submitted_typed(result['data'], meta, type_sets, date, items)
+                # 设备那边一格 = "某学生的某科"，按格子数报，跟它自己的 total 对得上
+                last_day = result['data'][-1] if result['data'] else []
+                for row in last_day:
+                    for s in required:
+                        if s < len(row) and row[s] == 1:
+                            submitted += 1
         except Exception:
             submitted = 0        # 解不开就当 0，别挡设备拿清单
 
@@ -475,11 +494,69 @@ def route_homework_required(path):
         'class_id': class_id,
         'date': date,
         'required': required,
+        'items': items,
+        'subjectNames': (meta or {}).get('subjectNames', {}),
+        'types': (meta or {}).get('types', {}),
+        'studentCount': student_count,
+        'submitted': submitted,
+        'total': len(required) * student_count,
+        'itemsTotal': required_total(meta, student_count, items),
+        'itemsSubmitted': items_submitted,
+    })
+
+
+def route_homework_items(path):
+    """GET /api/class/{id}/homework/items?date=YYYY-MM-DD
+    当天「每人每项」的已交矩阵。项级 UI 靠它精确置灰，不能只看科目位。"""
+    class_id = get_class_id(path)
+    if not class_id:
+        return json_response({'error': 'class not right', 'code': 'CLASS_NOT_RIGHT'}, 401)
+
+    date_param = (request.args.get('date') or '').strip()
+    if date_param:
+        try:
+            datetime.strptime(date_param, '%Y-%m-%d')
+        except ValueError:
+            return json_response({'error': '无效的日期，应为 YYYY-MM-DD'}, 400)
+        date = date_param
+    else:
+        date = datetime.now().strftime('%Y-%m-%d')
+
+    password = request.headers.get('X-Password')
+    password_hash = request.headers.get('X-Password-Hash')
+    if not password or not password_hash:
+        return json_response({'error': '需要密码验证'}, 401)
+
+    class_store = get_store_for_class(class_id)
+    class_data = asyncio_run(class_store.get('data'))
+    if not class_data:
+        return json_response({'error': 'class not right', 'code': 'CLASS_NOT_RIGHT'}, 401)
+    stored_hash = asyncio_run(class_store.get('password_hash'))
+    if stored_hash and password_hash != stored_hash:
+        return json_response({'error': '密码错误', 'code': 'BAD_PASSWORD'}, 401)
+
+    meta = asyncio_run(get_homework_meta(class_store))
+    items = asyncio_run(get_required_for_date(class_store, date))
+    marks = {}
+    if items and meta:
+        try:
+            result = asyncio_run(get_homework_data(class_store, password))
+            if result.get('exists'):
+                data = result['data']
+                students = len(data[0]) if data and data[0] else 0
+                type_sets = asyncio_run(load_type_sets(class_store, meta, students))
+                marks = item_marks_for_date(data, meta, type_sets, date, items)
+        except Exception:
+            marks = {}      # 解不开就当全未交，别挡住界面
+
+    return json_response({
+        'class_id': class_id,
+        'date': date,
+        'items': items,
         'subjectNames': (meta or {}).get('subjectNames', {}),
         'types': (meta or {}).get('types', {}),
         'studentCount': (meta or {}).get('studentCount', 0),
-        'submitted': submitted,
-        'total': required_total(meta, (meta or {}).get('studentCount', 0), required),
+        'marks': marks,
     })
 
 
@@ -507,14 +584,11 @@ def route_homework_get(path):
         return json_response({'error': '作业数据不存在'}, 404)
 
     rng = get_date_range(result['data'])
-    meta = asyncio_run(get_homework_meta(class_store)) or {}
     return json_response({
         'data': result['data'],
         'dateFrom': rng['dateFrom'].strftime('%Y-%m-%d') if rng['dateFrom'] else None,
         'dateTo': rng['dateTo'].strftime('%Y-%m-%d') if rng['dateTo'] else None,
         'totalDays': rng['totalDays'],
-        'types': meta.get('types', {}),
-        'typeData': asyncio_run(load_type_sets(class_store)),
     })
 
 
@@ -624,7 +698,9 @@ def route_homework_update(path):
 
     if student_id is None and raw_uid is None:
         return json_response({'error': '缺少学生标识: 需要 student_id 或 uid'}, 400)
-    if not target_date or subject_id is None:
+    is_swipe = student_id is None
+    # 设备刷卡：日期一律取北京时间今天；网页按学号提交才需要 target_date
+    if not is_swipe and (not target_date or subject_id is None):
         return json_response({'error': '缺少必要参数: target_date, subject_id'}, 400)
 
     password = request.headers.get('X-Password')
@@ -634,7 +710,6 @@ def route_homework_update(path):
 
     class_store = get_store_for_class(class_id)
     class_data = asyncio_run(class_store.get('data'))
-    # 班级不存在：401，让设备知道不是自己的网络问题
     if not class_data:
         return json_response({'error': 'class not right', 'code': 'CLASS_NOT_RIGHT'}, 401)
 
@@ -643,45 +718,77 @@ def route_homework_update(path):
         return json_response({'error': '密码错误', 'code': 'BAD_PASSWORD'}, 401)
 
     try:
-        # 用 uid 认人：把 UID 反查成学号
+        resolved_id = student_id
+        card_hit = None
         if student_id is None:
             if parse_uid(raw_uid) is None:
                 return json_response({'error': '缺少或非法的 uid（1~7 字节）'}, 400)
-            uuids_map = asyncio_run(get_uuids(class_store))
-            resolved = find_student_by_uid(uuids_map, raw_uid)
-            if resolved is None:
+            meta = asyncio_run(get_homework_meta(class_store))
+            store = asyncio_run(load_uuids(class_store, meta))
+            card_hit = find_uid(store, raw_uid)
+            if card_hit is None:
                 return json_response({'error': '该 UID 尚未绑定学号', 'code': 'UID_NOT_BOUND'}, 404)
-            resolved_id = resolved
+            resolved_id = card_hit['sid']
         else:
             resolved_id = normalize_uuid_student_id(student_id)
             if resolved_id is None or resolved_id <= 0:
                 return json_response({'error': f'无效的学生ID: {student_id}'}, 400)
 
-        # 提交前先查「今天这门课要不要交」，不交就不写库（409）
-        required = asyncio_run(get_required_for_date(class_store, target_date))
-        try:
-            subject_num = int(subject_id)
-        except (TypeError, ValueError):
-            return json_response({'error': f'无效的学科ID: {subject_id}'}, 400)
-        if (not required) or (subject_num not in required):
+        # 刷卡路径：卡本身绑死了「学号 + 科目 + 种类」，直接拿这一格去登记
+        if is_swipe:
+            card_subject = card_hit['subject'] if card_hit['subject'] >= 0 else (
+                int(subject_id) if subject_id is not None else -1)
+            if card_subject < 0:
+                return json_response({'error': '这张卡只绑了学号，没绑科目，请重新绑卡'}, 400)
+            swipe = asyncio_run(submit_swipe(class_store, int(resolved_id), card_subject,
+                                             card_hit['type'], password))
+            if swipe.get('noRequired'):
+                return json_response({'error': '今天没有布置作业', 'code': 'NO_HOMEWORK_TODAY',
+                                      'target_date': swipe['date'], 'required': [], 'items': []}, 409)
+            if swipe.get('notRequired'):
+                return json_response({
+                    'error': '这一项今天不用交', 'code': 'ITEM_NOT_REQUIRED',
+                    'target_date': swipe['date'], 'subject_id': card_subject,
+                    'type_id': card_hit['type'] if card_hit['type'] >= 0 else None,
+                    'required': sorted({it[0] for it in swipe['items']}),
+                    'items': swipe['items'],
+                }, 409)
             return json_response({
-                'error': 'not needed to send',
-                'code': 'SUBJECT_NOT_REQUIRED',
-                'target_date': target_date,
-                'subject_id': subject_num,
-                'required': required,
-            }, 409)
+                'message': '更新成功' if swipe['changed'] else '这一项之前就交过了',
+                'student_id': int(resolved_id), 'target_date': swipe['date'],
+                'subject_id': card_subject,
+                'type_id': card_hit['type'] if card_hit['type'] >= 0 else None,
+                'changed': bool(swipe['changed']),
+            })
 
         # 作业种类（第四维）：给了 type_id 只记这一种，不给就按旧语义"整科已交"
         raw_type = payload.get('type_id', payload.get('homework_type', payload.get('type')))
         type_id = None
-        if raw_type is not None:
+        if raw_type is not None and raw_type != '':
             try:
                 type_id = int(raw_type)
             except (TypeError, ValueError):
                 return json_response({'error': '无效的作业种类'}, 400)
             if type_id < 0:
                 return json_response({'error': '无效的作业种类'}, 400)
+
+        # 提交前先查「这一项作业要不要交」，不交就不写库（409）
+        required = asyncio_run(get_required_for_date(class_store, target_date))
+        try:
+            subject_num = int(subject_id)
+        except (TypeError, ValueError):
+            return json_response({'error': f'无效的学科ID: {subject_id}'}, 400)
+        allowed = (any(it[0] == subject_num for it in required) if type_id is None
+                   else any(it[0] == subject_num and (it[1] is None or it[1] == type_id) for it in required))
+        if (not required) or (not allowed):
+            return json_response({
+                'error': 'not needed to send',
+                'code': 'SUBJECT_NOT_REQUIRED',
+                'target_date': target_date,
+                'subject_id': subject_num,
+                'required': sorted({it[0] for it in required}),
+                'items': required,
+            }, 409)
 
         result = asyncio_run(submit_homework(class_store, resolved_id, target_date, subject_num,
                                              password, type_id))
@@ -704,7 +811,8 @@ def route_homework_day(path):
     payload = body_json()
     day_data = payload.get('day_data')
     target_date = payload.get('target_date')
-    required_subjects = payload.get('required_subjects')   # 可选：传了就覆盖当天应交清单
+    required_subjects = payload.get('required_subjects')   # 旧的纯科目号写法
+    required_items = payload.get('required_items')           # [[科目,种类], ...]，种类 null = 整科
 
     if not day_data or not isinstance(day_data, list):
         return json_response({'error': '缺少必要参数: day_data'}, 400)
@@ -723,14 +831,23 @@ def route_homework_day(path):
         result = asyncio_run(add_day_data(class_store, day_data, target_date, password))
         if result:
             date_str = target_date or datetime.now().strftime('%Y-%m-%d')
-            if required_subjects is not None:
-                required = asyncio_run(set_required_for_date(class_store, date_str, required_subjects))
-            else:
-                required = asyncio_run(get_required_for_date(class_store, date_str))
+            items = None
+            if required_items is not None or required_subjects is not None:
+                raw = required_items if required_items is not None else required_subjects
+                items = asyncio_run(set_required_for_date(class_store, date_str, raw))
+                # 布置 = 这些项记为未交，种类位也要清，否则上一轮的提交会残留
+                try:
+                    meta = asyncio_run(get_homework_meta(class_store))
+                    asyncio_run(reset_type_bits_for_date(class_store, meta, date_str, items,
+                                                         (meta or {}).get('studentCount', 0)))
+                except Exception:
+                    pass        # 位图清不动不影响布置结果
+            final_items = items if items is not None else asyncio_run(get_required_for_date(class_store, date_str))
             return json_response({
                 'message': '添加成功',
                 'target_date': date_str,
-                'required': required,
+                'required': sorted({it[0] for it in final_items}),
+                'items': final_items,
             })
         return json_response({'error': '保存失败'}, 500)
     except Exception as error:
@@ -775,11 +892,13 @@ def route_uuids_get(path):
     class_store, err = _uuid_store_verified()
     if err:
         return err
-    uuids = asyncio_run(get_uuids(class_store))
+    meta = asyncio_run(get_homework_meta(class_store))
+    store = asyncio_run(load_uuids(class_store, meta))
     return json_response({
         'class_id': get_class_id(path),
-        'count': len(uuids),
-        'uuids': {str(k): v for k, v in uuids.items()},
+        'count': count_uids(store),
+        'uuids': to_flat(store),         # 兼容老客户端：{ 学号: "AA:BB" }
+        'uuids3': to_object(store),      # 新三维：{ 学号: { 学科: { 种类: "AA:BB" } } }
     })
 
 
@@ -834,24 +953,21 @@ def route_uuids_add(path):
         return err
 
     try:
-        result = asyncio_run(add_uuid(class_store, student_id, uid))
-    except ValueError as e:
-        return json_response({'error': str(e)}, 400)
+        meta = asyncio_run(get_homework_meta(class_store))
+        students = int((meta or {}).get('studentCount') or 0) + 1
 
-    # 可选：绑卡同时登记作业（学科 + 可选作业种类）
-    submission = None
-    if payload.get('subject_id') is not None:
-        try:
-            subject_num = int(payload.get('subject_id'))
-        except (TypeError, ValueError):
-            return json_response({'error': '无效的学科ID'}, 400)
-        if subject_num < 0:
-            return json_response({'error': '无效的学科ID'}, 400)
+        subject_id = None
+        if payload.get('subject_id') is not None:
+            try:
+                subject_id = int(payload.get('subject_id'))
+            except (TypeError, ValueError):
+                return json_response({'error': '无效的学科ID'}, 400)
+            if subject_id < 0:
+                return json_response({'error': '无效的学科ID'}, 400)
 
-        target_date = payload.get('target_date') or datetime.now().strftime('%Y-%m-%d')
         raw_type = payload.get('type_id', payload.get('homework_type', payload.get('type')))
         type_id = None
-        if raw_type is not None:
+        if raw_type is not None and raw_type != '':
             try:
                 type_id = int(raw_type)
             except (TypeError, ValueError):
@@ -859,6 +975,23 @@ def route_uuids_add(path):
             if type_id < 0:
                 return json_response({'error': '无效的作业种类'}, 400)
 
+        result = asyncio_run(add_uuid(class_store, student_id, uid, {
+            'meta': meta, 'students': students,
+            'subject': 0 if subject_id is None else subject_id,
+            'type': 0 if type_id is None else type_id,
+        }))
+    except ValueError as e:
+        return json_response({'error': str(e)}, 400)
+
+    # 绑卡只管绑卡，不顺手把人记成已交。
+    # 三维绑卡必须传 subject_id/type_id，若沿用「传了就登记」，
+    # 老师一发卡就等于替学生交了作业，刷卡反而提示「之前就交过了」。
+    # 想同时登记的调用方显式传 submit: true。
+    submission = None
+    also_submit = payload.get('submit') is True or payload.get('also_submit') is True
+    if also_submit and subject_id is not None:
+        subject_num = subject_id
+        target_date = payload.get('target_date') or datetime.now().strftime('%Y-%m-%d')
         sid_num = normalize_uuid_student_id(student_id)
         if sid_num is None:
             return json_response({'error': '缺少或非法的 student_id'}, 400)
@@ -1033,9 +1166,12 @@ def dispatch(path):
         if method == 'GET' and '/api/class/' in path and '/homework/required' in path:
             return route_homework_required(path)
 
+        if method == 'GET' and '/api/class/' in path and '/homework/items' in path:
+            return route_homework_items(path)
+
         if (method == 'GET' and '/api/class/' in path and '/homework' in path
                 and '/meta' not in path and '/status' not in path and '/required' not in path
-                and '/student' not in path and '/raw' not in path):
+                and '/student' not in path and '/raw' not in path and '/items' not in path):
             return route_homework_get(path)
 
         if (method == 'GET' and '/api/class/' in path and '/homework/raw' in path

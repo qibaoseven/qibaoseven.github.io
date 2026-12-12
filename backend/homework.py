@@ -577,86 +577,27 @@ def _required_date_key(value=None):
     return _iso_date(value if isinstance(value, datetime.datetime) else _parse_date(value))
 
 
-async def get_required_map(class_store):
-    raw = await class_store.get(REQUIRED_KEY)
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
-
-
-async def get_required_for_date(class_store, date=None):
-    mapping = await get_required_map(class_store)
-    value = mapping.get(_required_date_key(date))
-    if not isinstance(value, list):
-        return []
-    out = []
-    for item in value:
-        try:
-            num = int(item)
-        except (TypeError, ValueError):
-            continue
-        if num >= 0:
-            out.append(num)
-    return out
-
-
-async def set_required_for_date(class_store, date, subjects):
-    key = _required_date_key(date)
-    mapping = await get_required_map(class_store)
-
-    items = []
-    if isinstance(subjects, list):
-        for item in subjects:
-            try:
-                num = int(item)
-            except (TypeError, ValueError):
-                continue
-            if num >= 0 and num not in items:
-                items.append(num)
-
-    if items:
-        mapping[key] = sorted(items)
-    else:
-        mapping.pop(key, None)          # 空数组 = 当天没有要交的科目
-
-    await class_store.set(REQUIRED_KEY, json.dumps(mapping, ensure_ascii=False))
-    return mapping.get(key, [])
-
-
-def count_submitted_for_date(homework_data, date, required):
-    """统计某天应交科目里已提交的条数（学生 1..N，跳过 0 号哨兵）"""
-    if not homework_data or not required:
-        return 0
-
-    total_days = len(homework_data)
-    date_from = _add_days(_today_start(), -(total_days - 1))
-    day_index = (_parse_date(date) - date_from).days
-    if day_index < 0 or day_index >= total_days:
-        return 0
-
-    day = homework_data[day_index] or []
-    count = 0
-    for sid in range(1, len(day)):
-        row = day[sid] or []
-        for subject in required:
-            if subject < len(row) and row[subject] == 1:
-                count += 1
-    return count
-
-
 # ========================================
-# 作业种类（第四维）
+# 作业种类（第四维）：分科定宽位图（与 netlify/functions/homework.js 一致）
 # ----------------------------------------
-# 主数据仍是 [天][学生][学科] 一 bit，保持不变（老班级照旧能读）；
-# 种类单独存一份明文小 JSON（和 required 同款思路），键 homework_types：
-#   { "2026-11-27": { "23": { "0": [0, 2] } } }
-# 语义：某天、某生、某科，已经交过的种类下标。该科所有种类交齐才把学科 bit 置 1。
+# 主数据仍是 [天][学生][学科] 一 bit，老班级照旧能读。
+# 种类按学科分宽：
+#   widths[s] = ceil(该科种类数 / 8)
+#   prefix[s] = sum(widths[0..s-1])
+#   stride    = sum(widths)
+#   偏移 = sid * stride + prefix[subject]
+#   格内第 i 种 = bit (i & 7)，落在 byte (i >> 3)
+#
+# 存储（键 homework_types，明文 JSON）：
+#   { "__v": 2, "__w": [...], "__n": [...], "__s": 52, "days": { dkey: base64 } }
+# 兼容旧格式 { dkey: { sid: { subject: [typeIdx] } } }，读取时自动转换。
+# 学科 bit = 该科所有种类交齐才置 1。
 # ========================================
+import base64 as _base64
+
 TYPES_KEY = 'homework_types'
+TYPE_STORE_KEY = TYPES_KEY
+TYPE_STORE_VERSION = 2
 
 
 def types_of(meta, subject_id):
@@ -672,8 +613,258 @@ def types_of(meta, subject_id):
     return [str(x) for x in value if str(x).strip()]
 
 
-async def load_type_sets(class_store):
+def type_widths_from_meta(meta, subject_count):
+    widths = []
+    counts = []
+    n = max(int(subject_count or 0), 0)
+    for s in range(n):
+        c = len(types_of(meta, s))
+        counts.append(c)
+        widths.append(0 if c == 0 else (c + 7) // 8)
+    return {'widths': widths, 'counts': counts}
+
+
+def type_layout(widths):
+    prefix = [0] * len(widths)
+    for i in range(1, len(widths)):
+        prefix[i] = prefix[i - 1] + widths[i - 1]
+    return {'prefix': prefix, 'stride': sum(widths)}
+
+
+class TypeStore:
+    def __init__(self, widths=None, counts=None, students=0):
+        self.version = TYPE_STORE_VERSION
+        self.widths = list(widths or [])
+        self.counts = list(counts or [])
+        layout = type_layout(self.widths)
+        self.prefix = layout['prefix']
+        self.stride = layout['stride']
+        self.students = max(int(students or 0), 0)
+        self.days = {}          # dkey -> bytearray
+
+
+def empty_type_store(widths=None, counts=None, students=0):
+    return TypeStore(widths, counts, students)
+
+
+def repack_type_store(src, dst):
+    """宽度或学生数变了就把旧位图重排到新布局；完全一致则直接复用。"""
+    if src is None or not src.stride:
+        return dst
+    if src.widths == dst.widths and src.students == dst.students:
+        dst.days = src.days
+        return dst
+    rows = min(src.students, dst.students)
+    for dkey, buf in src.days.items():
+        out = bytearray(dst.students * dst.stride)
+        for sid in range(rows):
+            for s in range(min(len(src.widths), len(dst.widths))):
+                w = min(src.widths[s] or 0, dst.widths[s] or 0)
+                if not w:
+                    continue
+                frm = sid * src.stride + src.prefix[s]
+                to = sid * dst.stride + dst.prefix[s]
+                if frm + w > len(buf):
+                    continue
+                out[to:to + w] = buf[frm:frm + w]
+        dst.days[dkey] = out
+    return dst
+
+
+async def load_type_sets(class_store, meta=None, students=0):
+    """加载种类位图。meta 用于推算正确宽度；students 为 0 表示沿用存档头。"""
     raw = await class_store.get(TYPES_KEY)
+    parsed = None
+    if raw:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            parsed = None
+
+    widths = []
+    counts = []
+    if meta:
+        w = type_widths_from_meta(meta, meta.get('subjectCount') or 0)
+        widths = w['widths']
+        counts = w['counts']
+    elif isinstance(parsed, dict) and isinstance(parsed.get('__w'), list):
+        widths = [int(n) for n in parsed['__w']]
+        counts = [int(n) for n in parsed['__n']] if isinstance(parsed.get('__n'), list) else [w * 8 for w in widths]
+
+    rows = students if students > 0 else int((parsed or {}).get('__s') or 0)
+    store = empty_type_store(widths, counts, rows)
+    if not isinstance(parsed, dict):
+        return store
+
+    # 新格式
+    if parsed.get('__v') == TYPE_STORE_VERSION:
+        old_w = [int(n) for n in (parsed.get('__w') or [])]
+        old_counts = [int(n) for n in parsed['__n']] if isinstance(parsed.get('__n'), list) else [w * 8 for w in old_w]
+        old_store = empty_type_store(old_w, old_counts, int(parsed.get('__s') or rows))
+        for k, v in (parsed.get('days') or {}).items():
+            try:
+                old_store.days[k] = bytearray(_base64.b64decode(v))
+            except Exception:
+                continue
+        return repack_type_store(old_store, store)
+
+    # 旧格式：{ dkey: { sid: { subject: [typeIdx] } } }
+    for dkey, day in parsed.items():
+        if not isinstance(dkey, str) or len(dkey) != 10:
+            continue
+        if not isinstance(day, dict):
+            continue
+        for sid_key, row in day.items():
+            try:
+                sid = int(sid_key)
+            except (TypeError, ValueError):
+                continue
+            if sid < 0 or not isinstance(row, dict):
+                continue
+            for subj_key, lst in row.items():
+                try:
+                    subj = int(subj_key)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(lst, list):
+                    continue
+                type_mark(store, dkey, sid, subj, [int(x) for x in lst])
+    return store
+
+
+async def save_type_sets(class_store, store):
+    if store is None or store.days is None:
+        await class_store.set(TYPES_KEY, '{}')
+        return
+    days = {dkey: _base64.b64encode(bytes(buf)).decode('ascii') for dkey, buf in store.days.items()}
+    await class_store.set(TYPES_KEY, json.dumps({
+        '__v': TYPE_STORE_VERSION,
+        '__w': store.widths or [],
+        '__n': store.counts or [],
+        '__s': store.students or 0,
+        'days': days,
+    }, separators=(',', ':')))
+
+
+def type_set_for(store, dkey, student_id, subject_id):
+    if store is None or store.days is None or not store.stride:
+        return []
+    buf = store.days.get(dkey)
+    if buf is None:
+        return []
+    w = store.widths[subject_id] if subject_id < len(store.widths) else 0
+    if not w:
+        return []
+    sid = int(student_id)
+    if sid < 0:
+        return []
+    base = sid * store.stride + store.prefix[subject_id]
+    if base + w > len(buf):
+        return []
+    limit_w = w * 8
+    limit = min(store.counts[subject_id] if subject_id < len(store.counts) else limit_w, limit_w)
+    return [i for i in range(limit) if (buf[base + (i >> 3)] >> (i & 7)) & 1]
+
+
+def type_mark(store, dkey, student_id, subject_id, idxs):
+    if store is None or not store.stride:
+        return
+    w = store.widths[subject_id] if subject_id < len(store.widths) else 0
+    if not w:
+        return
+    sid = int(student_id)
+    if sid < 0 or sid >= store.students:
+        return
+
+    need = store.students * store.stride
+    buf = store.days.get(dkey)
+    if buf is None or len(buf) != need:
+        nxt = bytearray(need)
+        if buf is not None:
+            n = min(len(buf), need)
+            nxt[0:n] = buf[0:n]
+        buf = nxt
+        store.days[dkey] = buf
+
+    base = sid * store.stride + store.prefix[subject_id]
+    limit_w = w * 8
+    limit = min(store.counts[subject_id] if subject_id < len(store.counts) else limit_w, limit_w)
+    for i in idxs or []:
+        try:
+            t = int(i)
+        except (TypeError, ValueError):
+            continue
+        if t < 0 or t >= limit:
+            continue
+        buf[base + (t >> 3)] |= (1 << (t & 7))
+
+
+# ---------- 应交作业项 ----------
+# 「应交作业项」统一成 [科目, 种类|null]；种类为 null 表示整科（兼容旧的纯科目号）
+def norm_req_item(entry):
+    if isinstance(entry, (list, tuple)):
+        try:
+            s = int(entry[0])
+        except (TypeError, ValueError, IndexError):
+            return None
+        raw_t = entry[1] if len(entry) > 1 else None
+        if raw_t is None or raw_t == '':
+            t = None
+        else:
+            try:
+                t = int(raw_t)
+            except (TypeError, ValueError):
+                return None
+        if s < 0:
+            return None
+        if t is not None and t < 0:
+            return None
+        return [s, t]
+    if isinstance(entry, dict):
+        s_raw = entry.get('s', entry.get('subject', entry.get('subject_id')))
+        raw_t = entry.get('t', entry.get('type', entry.get('type_id')))
+        try:
+            s = int(s_raw)
+        except (TypeError, ValueError):
+            return None
+        if raw_t is None or raw_t == '':
+            t = None
+        else:
+            try:
+                t = int(raw_t)
+            except (TypeError, ValueError):
+                return None
+        if s < 0:
+            return None
+        if t is not None and t < 0:
+            return None
+        return [s, t]
+    try:
+        s = int(entry)
+    except (TypeError, ValueError):
+        return None
+    return [s, None] if s >= 0 else None
+
+
+def norm_req_list(items):
+    if not isinstance(items, list):
+        return []
+    out = []
+    seen = set()
+    for entry in items:
+        item = norm_req_item(entry)
+        if item is None:
+            continue
+        key = f"{item[0]}:{'' if item[1] is None else item[1]}"
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+async def get_required_map(class_store):
+    raw = await class_store.get(REQUIRED_KEY)
     if not raw:
         return {}
     try:
@@ -683,48 +874,130 @@ async def load_type_sets(class_store):
         return {}
 
 
-async def save_type_sets(class_store, data):
-    await class_store.set(TYPES_KEY, json.dumps(data, ensure_ascii=False))
+async def get_required_for_date(class_store, date=None):
+    mapping = await get_required_map(class_store)
+    return norm_req_list(mapping.get(_required_date_key(date)))
 
 
-def type_set_for(root, date_key, sid, subject_id):
-    try:
-        value = root[date_key][str(sid)][str(subject_id)]
-    except (KeyError, TypeError):
-        return []
-    if not isinstance(value, list):
-        return []
-    out = []
-    for item in value:
-        try:
-            num = int(item)
-        except (TypeError, ValueError):
+async def set_required_for_date(class_store, date, items):
+    key = _required_date_key(date)
+    mapping = await get_required_map(class_store)
+    lst = norm_req_list(items)
+    if lst:
+        mapping[key] = lst
+    else:
+        mapping.pop(key, None)          # 空数组 = 当天没有要交的作业
+    await class_store.set(REQUIRED_KEY, json.dumps(mapping, ensure_ascii=False))
+    return mapping.get(key, [])
+
+
+async def reset_type_bits_for_date(class_store, meta, date, items, students=0):
+    """布置作业时把选中作业项的已交位清掉（种类位单独存，不清会留下旧提交）。"""
+    lst = norm_req_list(items)
+    if not lst:
+        return 0
+    store = await load_type_sets(class_store, meta or None, students or 0)
+    if store is None or not store.stride:
+        return 0
+    buf = store.days.get(_required_date_key(date))
+    if buf is None:
+        return 0
+    for subject, type_id in lst:
+        w = store.widths[subject] if subject < len(store.widths) else 0
+        if not w:
             continue
-        if num >= 0 and num not in out:
-            out.append(num)
-    return out
+        limit = min(store.counts[subject] if subject < len(store.counts) else w * 8, w * 8)
+        for sid in range(1, store.students):
+            base = sid * store.stride + store.prefix[subject]
+            if type_id is None:
+                for t in range(limit):
+                    buf[base + (t >> 3)] &= ~(1 << (t & 7))
+            elif type_id < limit:
+                buf[base + (type_id >> 3)] &= ~(1 << (type_id & 7))
+    await save_type_sets(class_store, store)
+    return len(lst)
 
 
-def type_mark(root, date_key, sid, subject_id, idxs):
-    marked = type_set_for(root, date_key, sid, subject_id)
-    for i in idxs:
-        if i not in marked:
-            marked.append(i)
-    marked.sort()
-    root.setdefault(date_key, {}).setdefault(str(sid), {})[str(subject_id)] = marked
+def count_submitted_for_date(homework_data, date, required):
+    """统计某天应交项里已提交的条数（学生 1..N，跳过 0 号哨兵）。"""
+    required_list = required if isinstance(required, list) else []
+    if not homework_data or not required_list:
+        return 0
+
+    total_days = len(homework_data)
+    date_from = _add_days(_today_start(), -(total_days - 1))
+    day_index = (_parse_date(date) - date_from).days
+    if day_index < 0 or day_index >= total_days:
+        return 0
+
+    day = homework_data[day_index] or []
+    count = 0
+    for sid in range(1, len(day)):
+        row = day[sid] or []
+        for subject in required_list:
+            if subject < len(row) and row[subject] == 1:
+                count += 1
+    return count
 
 
 def required_total(meta, student_count, required):
-    """该天应交条数 = 学生数 × Σ(每科种类数，未配种类算 1)"""
+    """该天应交条数 = 学生数 × Σ(每项计数；整科 = 该科种类数，未配种类算 1)"""
     per_student = 0
-    for subject in required or []:
-        count = len(types_of(meta, subject))
-        per_student += 1 if count == 0 else count
+    for subject, type_id in norm_req_list(required):
+        if type_id is not None:
+            per_student += 1
+            continue
+        n = len(types_of(meta, subject))
+        per_student += n if n else 1
     return (student_count or 0) * per_student
 
 
+def item_submitted(homework_data, meta, type_sets, date, sid, subject, type_id):
+    """某学生某一项作业（科目·种类）在指定日期是否已交。项级 UI 靠它精确置灰。"""
+    if not homework_data:
+        return False
+    total_days = len(homework_data)
+    date_from = _add_days(_today_start(), -(total_days - 1))
+    day_index = (_parse_date(date) - date_from).days
+    if day_index < 0 or day_index >= total_days:
+        return False
+
+    dkey = _iso_date(_parse_date(date))
+    day = homework_data[day_index] or []
+    row = day[sid] if sid < len(day) else []
+    row = row or []
+    types = types_of(meta, subject)
+    if not types:
+        return subject < len(row) and row[subject] == 1
+    done = type_set_for(type_sets, dkey, sid, subject)
+    # type_id 为 None = 这一科没细分种类，整科交齐才算这一项交了
+    if type_id is None or type_id < 0:
+        return all(i in done for i in range(len(types)))
+    return type_id in done
+
+
+def item_marks_for_date(homework_data, meta, type_sets, date, items):
+    """当天「每人每项」的已交矩阵：{ 学号: [与 items 一一对应的 bool] }"""
+    marks = {}
+    if not homework_data or not items:
+        return marks
+    total_days = len(homework_data)
+    date_from = _add_days(_today_start(), -(total_days - 1))
+    day_index = (_parse_date(date) - date_from).days
+    if day_index < 0 or day_index >= total_days:
+        return marks
+
+    day = homework_data[day_index] or []
+    for sid in range(1, len(day)):
+        marks[str(sid)] = [
+            item_submitted(homework_data, meta, type_sets, date, sid, s, t)
+            for s, t in items
+        ]
+    return marks
+
+
 def count_submitted_typed(homework_data, meta, type_sets, date, required):
-    """已交条数：种类级；没配种类按学科 bit 算 1"""
+    """已交条数：种类级；没配种类按学科 bit 算 1。"""
     if not homework_data or not required:
         return 0
 
@@ -739,15 +1012,82 @@ def count_submitted_typed(homework_data, meta, type_sets, date, required):
     count = 0
     for sid in range(1, len(day)):
         row = day[sid] or []
-        for subject in required:
+        for subject, type_id in required:
             types = types_of(meta, subject)
             if not types:
                 if subject < len(row) and row[subject] == 1:
                     count += 1
-            else:
-                done = [i for i in type_set_for(type_sets, date_key, sid, subject) if i < len(types)]
-                count += len(done)
+            elif type_id is None:
+                count += len([i for i in type_set_for(type_sets, date_key, sid, subject) if i < len(types)])
+            elif type_id in type_set_for(type_sets, date_key, sid, subject):
+                count += 1
     return count
+
+
+# ========================================
+# 刷卡：卡本身绑死了「学号 + 科目 + 种类」，直接拿这一格去登记
+# ========================================
+BJ_OFFSET = datetime.timedelta(hours=8)
+
+
+def bj_today_key():
+    """北京时间的今天。服务器可能是 UTC，直接用 now 会差 8 小时。"""
+    d = datetime.datetime.now(datetime.timezone.utc) + BJ_OFFSET
+    return f'{d.year:04d}-{d.month:02d}-{d.day:02d}'
+
+
+async def submit_swipe(class_store, student_id, subject_id, type_id, password=None):
+    if not password:
+        raise Exception('更新作业需要密码')
+    homework_data = await load_homework_data(class_store, password)
+    if not homework_data:
+        raise Exception('作业系统尚未初始化')
+
+    day = len(homework_data) - 1                      # 最后一行 = 今天
+    students = len(homework_data[day])
+    subjects = len(homework_data[day][0])
+    if student_id <= 0 or student_id >= students:
+        raise Exception(f'无效的学生ID: {student_id}')
+
+    date = bj_today_key()
+    meta = await get_homework_meta(class_store) or {}
+    items = await get_required_for_date(class_store, date)
+    if not items:
+        return {'saved': True, 'changed': False, 'noRequired': True, 'date': date, 'items': []}
+
+    # 卡绑定的就是这一格：学号 + 科目 + 种类（type_id < 0 表示这张卡只绑到科目）
+    s = int(subject_id)
+    t = -1 if type_id is None else int(type_id)
+    if s < 0 or s >= subjects:
+        raise Exception('这张卡绑的科目超出范围')
+
+    hit = any(it[0] == s and (it[1] is None or it[1] == t) for it in items) if t >= 0 \
+        else any(it[0] == s for it in items)
+    if not hit:
+        return {'saved': True, 'changed': False, 'notRequired': True, 'date': date, 'items': items,
+                'item': {'subject': s, 'type': t}}
+
+    type_sets = await load_type_sets(class_store, meta, students)
+    row = homework_data[day][student_id]
+    subject_types = types_of(meta, s)
+    changed = False
+
+    if t < 0 or not subject_types:
+        changed = row[s] != 1
+        row[s] = 1
+    else:
+        before = type_set_for(type_sets, date, student_id, s)
+        changed = t not in before
+        if changed:
+            type_mark(type_sets, date, student_id, s, [t])
+            after = type_set_for(type_sets, date, student_id, s)
+            row[s] = 1 if all(i in after for i in range(len(subject_types))) else 0
+
+    saved = await save_homework_data(class_store, homework_data, password)
+    if type_sets.stride > 0:
+        await save_type_sets(class_store, type_sets)
+    return {'saved': bool(saved), 'changed': changed, 'date': date, 'items': items,
+            'item': {'subject': s, 'type': None if t < 0 else t}}
 
 
 async def submit_homework(class_store, student_id, target_date, subject_id, password=None, type_id=None):
@@ -791,7 +1131,7 @@ async def submit_homework(class_store, student_id, target_date, subject_id, pass
 
     meta = await get_homework_meta(class_store) or {}
     subject_types = types_of(meta, subject_id)
-    type_sets = await load_type_sets(class_store)
+    type_sets = await load_type_sets(class_store, meta, actual_students)
 
     was_set = homework_data[day_index][student_id][subject_id] == 1
     changed = not was_set
@@ -818,5 +1158,6 @@ async def submit_homework(class_store, student_id, target_date, subject_id, pass
         types_done = after
 
     saved = await save_homework_data(class_store, homework_data, password)
-    await save_type_sets(class_store, type_sets)
+    if type_sets.stride > 0:
+        await save_type_sets(class_store, type_sets)
     return {'saved': bool(saved), 'changed': changed, 'typesDone': types_done}
