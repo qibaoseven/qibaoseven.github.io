@@ -224,13 +224,29 @@ pub fn route_homework_required(req: &Request, st: &AppState) -> Response {
     }
 
     let meta = load_meta(&store);
-    let required = required_for_date(&store, &date_str);
+    let items = required_for_date(&store, &date_str);
+    // 设备只认科目号：把项级清单压成科目并集返回
+    let mut required: Vec<usize> = items.iter().map(|(s, _)| *s).collect();
+    required.sort_unstable();
+    required.dedup();
     let student_count = meta.get("studentCount").and_then(|v| v.as_i64()).unwrap_or(0);
     let mut submitted = 0usize;
-    if !required.is_empty() {
+    let mut items_submitted = 0usize;
+    if !items.is_empty() {
         if let Ok(Some(data)) = hw_load(&store, &creds.password) {
-            let type_sets = load_type_sets(&store);
-            submitted = count_submitted_typed(&data, &meta, &type_sets, &date, &required);
+            let students = data.first().map(|d| d.len()).unwrap_or(0);
+            let type_sets = load_type_sets(&store, Some(&meta), students);
+            items_submitted = count_submitted_typed(&data, &meta, &type_sets, &date, &items);
+            // 设备那边一格 = "某学生的某科"，按格子数报
+            if let Some(last_day) = data.last() {
+                for row in last_day {
+                    for s in &required {
+                        if *s < row.len() && row[*s] == 1 {
+                            submitted += 1;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -239,11 +255,69 @@ pub fn route_homework_required(req: &Request, st: &AppState) -> Response {
             "class_id": class_id,
             "date": date_str,
             "required": required.iter().map(|n| json!(*n)).collect::<Vec<Value>>(),
+            "items": req_items_to_value(&items),
             "subjectNames": meta.get("subjectNames").cloned().unwrap_or_else(|| json!({})),
             "types": meta.get("types").cloned().unwrap_or_else(|| json!({})),
             "studentCount": student_count,
             "submitted": submitted,
-            "total": required_total(&meta, student_count as usize, &required),
+            "total": required.len() * student_count as usize,
+            "itemsTotal": required_total(&meta, student_count as usize, &items),
+            "itemsSubmitted": items_submitted,
+        }),
+        200,
+    )
+}
+
+/// GET /api/class/{id}/homework/items?date=YYYY-MM-DD
+/// 当天「每人每项」的已交矩阵。项级 UI 靠它精确置灰，不能只看科目位。
+pub fn route_homework_items(req: &Request, st: &AppState) -> Response {
+    let class_id = match class_id_of(req) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+
+    let date_text = match req.param("date") {
+        Some(d) if !d.is_empty() => d,
+        _ => iso_date(&today_local()),
+    };
+    let date = match parse_date(&date_text) {
+        Some(d) => d,
+        None => return Response::error("无效的日期，应为 YYYY-MM-DD", 400, None),
+    };
+    let date_str = iso_date(&date);
+
+    let creds = match Credentials::from(req) {
+        Some(c) => c,
+        None => return Response::error("需要密码验证", 401, None),
+    };
+    let store = st.class_store(&class_id);
+    if let Err(r) = require_class_data(&store) {
+        return r;
+    }
+    if !hash_matches(&store, &creds.hash) {
+        return Response::error("密码错误", 401, Some("BAD_PASSWORD"));
+    }
+
+    let meta = load_meta(&store);
+    let items = required_for_date(&store, &date_str);
+    let mut marks = json!({});
+    if !items.is_empty() {
+        if let Ok(Some(data)) = hw_load(&store, &creds.password) {
+            let students = data.first().map(|d| d.len()).unwrap_or(0);
+            let type_sets = load_type_sets(&store, Some(&meta), students);
+            marks = item_marks_for_date(&data, &meta, &type_sets, &date, &items);
+        }
+    }
+
+    Response::json(
+        &json!({
+            "class_id": class_id,
+            "date": date_str,
+            "items": req_items_to_value(&items),
+            "subjectNames": meta.get("subjectNames").cloned().unwrap_or_else(|| json!({})),
+            "types": meta.get("types").cloned().unwrap_or_else(|| json!({})),
+            "studentCount": meta.get("studentCount").and_then(|v| v.as_i64()).unwrap_or(0),
+            "marks": marks,
         }),
         200,
     )
@@ -271,8 +345,6 @@ pub fn route_homework_get(req: &Request, st: &AppState) -> Response {
     let mut out = hw_date_range(&data);
     out["data"] = json!(data);
     let meta = load_meta(&store);
-    out["types"] = meta.get("types").cloned().unwrap_or_else(|| json!({}));
-    out["typeData"] = load_type_sets(&store);
     Response::json(&out, 200)
 }
 
@@ -420,10 +492,12 @@ pub fn route_homework_update(req: &Request, st: &AppState) -> Response {
     let target_date = body.get("target_date").and_then(|v| v.as_str()).unwrap_or("");
     let subject_raw = body.get("subject_id");
 
-    if sid_raw.map(|v| v.is_null()).unwrap_or(true) && uid_raw.map(|v| v.is_null()).unwrap_or(true) {
+    let is_swipe = sid_raw.map(|v| v.is_null()).unwrap_or(true);
+    if is_swipe && uid_raw.map(|v| v.is_null()).unwrap_or(true) {
         return Response::error("缺少学生标识: 需要 student_id 或 uid", 400, None);
     }
-    if target_date.is_empty() || subject_raw.is_none() {
+    // 设备刷卡：日期一律取北京时间今天；网页按学号提交才需要 target_date
+    if !is_swipe && (target_date.is_empty() || subject_raw.is_none()) {
         return Response::error("缺少必要参数: target_date, subject_id", 400, None);
     }
 
@@ -439,7 +513,8 @@ pub fn route_homework_update(req: &Request, st: &AppState) -> Response {
         return Response::error("密码错误", 401, Some("BAD_PASSWORD"));
     }
 
-    // 学生：直接给 student_id，或用 uid 反查
+    // 学生：直接给 student_id，或用 uid 反查（三维表：学号 + 科目 + 种类）
+    let mut card_hit: Option<crate::uuids::UuidHit> = None;
     let resolved: usize = if let Some(v) = sid_raw.filter(|v| !v.is_null()) {
         let n = if let Some(n) = v.as_i64() {
             n
@@ -458,20 +533,83 @@ pub fn route_homework_update(req: &Request, st: &AppState) -> Response {
         n as usize
     } else {
         let uid_value = uid_raw.unwrap();
-        let uid = match parse_uid(uid_value) {
-            Some(u) => u,
-            None => return Response::error("缺少或非法的 uid（1~7 字节）", 400, None),
+        if parse_uid(uid_value).is_none() {
+            return Response::error("缺少或非法的 uid（1~7 字节）", 400, None);
+        }
+        let meta = load_meta(&store);
+        let ustore = match crate::uuids::load_uuids(&store, Some(&meta), 0) {
+            Ok(s) => s,
+            Err(msg) => return Response::error(&msg, 400, None),
         };
-        let uuids = load_uuids_now(&store);
-        let mapped = uuids
-            .iter()
-            .find(|(_, v)| v.as_slice() == uid.as_slice())
-            .map(|(k, _)| *k);
-        match mapped {
-            Some(n) => n as usize,
+        match crate::uuids::find_uid(&ustore, uid_value) {
+            Some(hit) => {
+                let sid = hit.sid;
+                card_hit = Some(hit);
+                sid
+            }
             None => return Response::error("该 UID 尚未绑定学号", 404, Some("UID_NOT_BOUND")),
         }
     };
+
+    // 刷卡路径：卡本身绑死了「学号 + 科目 + 种类」，直接拿这一格去登记
+    if is_swipe {
+        let hit = card_hit.clone().unwrap();
+        // 老卡只绑了学号（subject = -1），退回用请求里的科目、按整科记
+        let card_subject: i64 = if hit.subject >= 0 {
+            hit.subject
+        } else if let Some(v) = subject_raw.and_then(|v| v.as_i64()) {
+            v
+        } else {
+            -1
+        };
+        if card_subject < 0 {
+            return Response::error("这张卡只绑了学号，没绑科目，请重新绑卡", 400, None);
+        }
+        let swipe = match submit_swipe(&store, &creds.password, resolved, card_subject, hit.r#type) {
+            Ok(r) => r,
+            Err(msg) => return Response::error(&msg, 400, None),
+        };
+        if swipe.no_required {
+            return Response::json(
+                &json!({
+                    "error": "今天没有布置作业",
+                    "code": "NO_HOMEWORK_TODAY",
+                    "target_date": swipe.date,
+                    "required": [],
+                    "items": [],
+                }),
+                409,
+            );
+        }
+        if swipe.not_required {
+            let mut required: Vec<usize> = swipe.items.iter().map(|(s, _)| *s).collect();
+            required.sort_unstable();
+            required.dedup();
+            return Response::json(
+                &json!({
+                    "error": "这一项今天不用交",
+                    "code": "ITEM_NOT_REQUIRED",
+                    "target_date": swipe.date,
+                    "subject_id": card_subject,
+                    "type_id": if hit.r#type >= 0 { json!(hit.r#type) } else { Value::Null },
+                    "required": required.iter().map(|n| json!(*n)).collect::<Vec<Value>>(),
+                    "items": req_items_to_value(&swipe.items),
+                }),
+                409,
+            );
+        }
+        return Response::json(
+            &json!({
+                "message": if swipe.changed { "更新成功" } else { "这一项之前就交过了" },
+                "student_id": resolved,
+                "target_date": swipe.date,
+                "subject_id": card_subject,
+                "type_id": if hit.r#type >= 0 { json!(hit.r#type) } else { Value::Null },
+                "changed": swipe.changed,
+            }),
+            200,
+        );
+    }
 
     let subject_id: i64 = if let Some(n) = subject_raw.and_then(|v| v.as_i64()) {
         n
@@ -484,10 +622,23 @@ pub fn route_homework_update(req: &Request, st: &AppState) -> Response {
         return Response::error("无效的学科ID", 400, None);
     };
 
-    // 只允许当天应交的科目
-    let required = required_for_date(&store, target_date);
-    let req_i64 = required.iter().map(|n| *n as i64).collect::<Vec<i64>>();
-    if required.is_empty() || !req_i64.contains(&subject_id) {
+    // 提交前先查「这一项作业要不要交」，不交就不写库（409）
+    let items = required_for_date(&store, target_date);
+    let raw_type_for_check = body
+        .get("type_id")
+        .or_else(|| body.get("homework_type"))
+        .or_else(|| body.get("type"))
+        .and_then(|v| v.as_i64());
+    let allowed = match raw_type_for_check {
+        None => items.iter().any(|(a, _)| *a as i64 == subject_id),
+        Some(t) => items
+            .iter()
+            .any(|(a, b)| *a as i64 == subject_id && (b.is_none() || b.map(|x| x as i64) == Some(t))),
+    };
+    if items.is_empty() || !allowed {
+        let mut required: Vec<usize> = items.iter().map(|(s, _)| *s).collect();
+        required.sort_unstable();
+        required.dedup();
         return Response::json(
             &json!({
                 "error": "not needed to send",
@@ -495,6 +646,7 @@ pub fn route_homework_update(req: &Request, st: &AppState) -> Response {
                 "target_date": target_date,
                 "subject_id": subject_id,
                 "required": required.iter().map(|n| json!(*n)).collect::<Vec<Value>>(),
+                "items": req_items_to_value(&items),
             }),
             409,
         );
@@ -550,31 +702,6 @@ pub fn route_homework_update(req: &Request, st: &AppState) -> Response {
     )
 }
 
-/// 读 uuids：学号 → 7 字节
-fn load_uuids_now(store: &crate::store::Store) -> Vec<(i64, Vec<u8>)> {
-    let raw = store.get("uuids").unwrap_or_default();
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let parsed: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let map = match parsed {
-        Value::Object(m) => m,
-        _ => return Vec::new(),
-    };
-    let mut out = Vec::new();
-    for (k, v) in map {
-        if let Ok(sid) = k.trim().parse::<i64>() {
-            if let Some(uid) = parse_uid(&v) {
-                out.push((sid, uid));
-            }
-        }
-    }
-    out.sort_by_key(|(sid, _)| *sid);
-    out
-}
 
 pub fn route_homework_day(req: &Request, st: &AppState) -> Response {
     let class_id = match get_class_id(&req.path) {
@@ -675,31 +802,29 @@ pub fn route_homework_day(req: &Request, st: &AppState) -> Response {
         return Response::error("保存失败", 500, None);
     }
 
-    let required = match body.get("required_subjects").and_then(|v| v.as_array()) {
-        Some(arr) => {
-            let mut nums = Vec::new();
-            for x in arr {
-                if let Some(n) = x.as_i64() {
-                    nums.push(n);
-                } else if let Some(s) = x.as_str() {
-                    if let Ok(n) = s.trim().parse::<i64>() {
-                        nums.push(n);
-                    }
-                }
-            }
-            set_required_for_date(&store, &target_date, &nums)
+    // required_items 优先，其次旧的 required_subjects（纯科目号）
+    let raw_items = body.get("required_items").or_else(|| body.get("required_subjects"));
+    let items = match raw_items {
+        Some(raw) => {
+            let items = set_required_for_date(&store, &target_date, raw);
+            // 布置 = 这些项记为未交，种类位也要清，否则上一轮的提交会残留
+            let meta = load_meta(&store);
+            let students = meta.get("studentCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            reset_type_bits_for_date(&store, Some(&meta), &target_date, &items, students);
+            items
         }
-        None => required_for_date(&store, &target_date)
-            .iter()
-            .map(|n| *n as i64)
-            .collect(),
+        None => required_for_date(&store, &target_date),
     };
+    let mut required: Vec<usize> = items.iter().map(|(s, _)| *s).collect();
+    required.sort_unstable();
+    required.dedup();
 
     Response::json(
         &json!({
             "message": "添加成功",
             "target_date": target_date,
-            "required": required,
+            "required": required.iter().map(|n| json!(*n)).collect::<Vec<Value>>(),
+            "items": req_items_to_value(&items),
         }),
         200,
     )

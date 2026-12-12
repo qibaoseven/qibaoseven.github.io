@@ -204,9 +204,23 @@ pub fn route_uuids_get(req: &Request, st: &AppState) -> Response {
     if !hash_matches(&store, &creds.hash) {
         return Response::error("密码错误", 401, None);
     }
-    let uuids = load_uuids_sorted(&store);
-    let count = uuids.as_object().map(|m| m.len()).unwrap_or(0);
-    Response::json(&json!({"class_id": class_id, "count": count, "uuids": uuids}), 200)
+    let meta = match store.get("homework_meta") {
+        Some(raw) if !raw.is_empty() => serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({})),
+        _ => json!({}),
+    };
+    let us = match crate::uuids::load_uuids(&store, Some(&meta), 0) {
+        Ok(s) => s,
+        Err(msg) => return Response::error(&msg, 400, None),
+    };
+    Response::json(
+        &json!({
+            "class_id": class_id,
+            "count": crate::uuids::count_uids(&us),
+            "uuids": crate::uuids::to_flat(&us),
+            "uuids3": crate::uuids::to_object(&us),
+        }),
+        200,
+    )
 }
 
 pub fn route_uuids_add(req: &Request, st: &AppState) -> Response {
@@ -261,32 +275,49 @@ pub fn route_uuids_add(req: &Request, st: &AppState) -> Response {
         return Response::error("密码错误", 401, None);
     }
 
-    let uuids = load_uuids_sorted(&store);
-    let sid = sid_num.to_string();
-    let mut map = match uuids {
-        Value::Object(m) => m,
-        _ => Map::new(),
+    let meta = match store.get("homework_meta") {
+        Some(raw) if !raw.is_empty() => serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({})),
+        _ => json!({}),
     };
-
-    // 同一张卡不能绑两个学号
-    for (k, v) in map.iter() {
-        if k == &sid {
-            continue;
-        }
-        if parse_uid(v).as_deref() == Some(uid.as_slice()) {
-            return Response::error(&format!("该 UID 已绑定学号 {}", k), 400, None);
-        }
+    let students = meta.get("studentCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
+    let subject_for_bind = body.get("subject_id").filter(|v| !v.is_null()).and_then(|v| v.as_i64()).unwrap_or(0);
+    let type_for_bind = body
+        .get("type_id")
+        .or_else(|| body.get("homework_type"))
+        .or_else(|| body.get("type"))
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if subject_for_bind < 0 || type_for_bind < 0 {
+        return Response::error("无效的学科ID", 400, None);
     }
+    let bind = match crate::uuids::add_uuid(
+        &store,
+        sid_num,
+        uid_raw,
+        crate::uuids::AddOptions {
+            meta: Some(&meta),
+            students,
+            subject: subject_for_bind as usize,
+            r#type: type_for_bind as usize,
+        },
+    ) {
+        Ok(v) => v,
+        Err(msg) => return Response::error(&msg, 400, None),
+    };
+    let added = bind.get("added").and_then(|v| v.as_bool()).unwrap_or(false);
+    let count = bind.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+    let ordered = bind.get("uuids").cloned().unwrap_or_else(|| json!({}));
+    let _ = &uid;
 
-    let added = !map.contains_key(&sid);
-    map.insert(sid, json!(uid));
-
-    let ordered = ordered_uuids(&map);
-    store.set("uuids", &serde_json::to_string(&ordered).unwrap_or_default());
-    let count = ordered.as_object().map(|m| m.len()).unwrap_or(0);
-
-    // 可选：绑卡同时登记作业（学科 + 可选作业种类）
+    // 绑卡只管绑卡，不顺手把人记成已交。
+    // 三维绑卡必须传 subject_id/type_id，若沿用「传了就登记」，
+    // 老师一发卡就等于替学生交了作业，刷卡反而提示「之前就交过了」。
+    // 想同时登记的调用方显式传 submit: true。
+    let also_submit = body.get("submit").and_then(|v| v.as_bool()) == Some(true)
+        || body.get("also_submit").and_then(|v| v.as_bool()) == Some(true);
     let mut submission = Value::Null;
+    if also_submit {
     if let Some(v) = body.get("subject_id").filter(|v| !v.is_null()) {
         let subject_id: i64 = if let Some(n) = v.as_i64() {
             n
@@ -326,6 +357,7 @@ pub fn route_uuids_add(req: &Request, st: &AppState) -> Response {
             }
             Err(msg) => return Response::error(&msg, 400, None),
         }
+    }
     }
 
     Response::json(

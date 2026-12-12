@@ -81,6 +81,9 @@ pub fn handle_api(req: &Request, st: &AppState) -> Response {
     if m == "GET" && has(p, "/api/class/") && has(p, "/homework/required") {
         return route_homework_required(req, st);
     }
+    if m == "GET" && has(p, "/api/class/") && has(p, "/homework/items") {
+        return route_homework_items(req, st);
+    }
     if m == "GET"
         && has(p, "/api/class/")
         && has(p, "/homework")
@@ -89,6 +92,7 @@ pub fn handle_api(req: &Request, st: &AppState) -> Response {
         && !has(p, "/required")
         && !has(p, "/student")
         && !has(p, "/raw")
+        && !has(p, "/items")
     {
         return route_homework_get(req, st);
     }

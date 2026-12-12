@@ -195,66 +195,119 @@ pub fn required_map(store: &Store) -> Map<String, Value> {
         Some(r) if !r.is_empty() => r,
         _ => return out,
     };
-    let parsed: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return out,
-    };
-    if let Value::Object(map) = parsed {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
         for (k, v) in map {
-            if let Value::Array(items) = v {
-                let mut nums = Vec::new();
-                for it in items {
-                    if let Some(n) = it.as_i64() {
-                        nums.push(n);
-                    } else if let Some(s) = it.as_str() {
-                        if let Ok(n) = s.trim().parse::<i64>() {
-                            nums.push(n);
-                        }
-                    }
-                }
-                out.insert(k, Value::Array(nums.iter().map(|n| json!(*n)).collect()));
+            if v.is_array() {
+                out.insert(k, v);
             }
         }
     }
     out
 }
 
-pub fn required_for_date(store: &Store, date: &str) -> Vec<usize> {
-    let map = required_map(store);
-    map.get(date)
-        .and_then(|v| v.as_array().cloned())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_i64())
-                .filter(|n| *n >= 0)
-                .map(|n| n as usize)
-                .collect()
-        })
-        .unwrap_or_default()
+/// 「应交作业项」统一成 (科目, 种类)；种类为 None 表示整科（兼容旧的纯科目号）
+pub type ReqItem = (usize, Option<usize>);
+
+pub fn norm_req_item(entry: &Value) -> Option<ReqItem> {
+    if let Value::Array(arr) = entry {
+        if arr.is_empty() {
+            return None;
+        }
+        let s = arr[0].as_i64().or_else(|| arr[0].as_str()?.trim().parse::<i64>().ok())?;
+        if s < 0 {
+            return None;
+        }
+        let t = if arr.len() > 1 && !arr[1].is_null() {
+            let raw = if let Value::String(st) = &arr[1] {
+                if st.trim().is_empty() {
+                    return Some((s as usize, None));
+                }
+                st.trim().parse::<i64>().ok()?
+            } else {
+                arr[1].as_i64()?
+            };
+            if raw < 0 {
+                return None;
+            }
+            Some(raw as usize)
+        } else {
+            None
+        };
+        return Some((s as usize, t));
+    }
+    if let Value::Object(map) = entry {
+        let s_val = map.get("s").or_else(|| map.get("subject")).or_else(|| map.get("subject_id"))?;
+        let s = s_val.as_i64().or_else(|| s_val.as_str()?.trim().parse::<i64>().ok())?;
+        if s < 0 {
+            return None;
+        }
+        let t_val = map.get("t").or_else(|| map.get("type")).or_else(|| map.get("type_id"));
+        let t = match t_val {
+            None | Some(Value::Null) => None,
+            Some(Value::String(st)) if st.trim().is_empty() => None,
+            Some(v) => {
+                let n = v.as_i64().or_else(|| v.as_str()?.trim().parse::<i64>().ok())?;
+                if n < 0 {
+                    return None;
+                }
+                Some(n as usize)
+            }
+        };
+        return Some((s as usize, t));
+    }
+    let s = entry.as_i64().or_else(|| entry.as_str()?.trim().parse::<i64>().ok())?;
+    if s < 0 {
+        return None;
+    }
+    Some((s as usize, None))
 }
 
-pub fn set_required_for_date(store: &Store, date: &str, subjects: &[i64]) -> Vec<i64> {
-    let mut map = required_map(store);
-    let mut items: Vec<i64> = Vec::new();
-    for s in subjects {
-        if *s >= 0 && !items.contains(s) {
-            items.push(*s);
+pub fn norm_req_list(items: &Value) -> Vec<ReqItem> {
+    let arr = match items.as_array() {
+        Some(a) => a,
+        None => return Vec::new(),
+    };
+    let mut out: Vec<ReqItem> = Vec::new();
+    for entry in arr {
+        if let Some(item) = norm_req_item(entry) {
+            if !out.contains(&item) {
+                out.push(item);
+            }
         }
     }
-    if items.is_empty() {
+    out
+}
+
+pub fn required_for_date(store: &Store, date: &str) -> Vec<ReqItem> {
+    let map = required_map(store);
+    map.get(date).map(norm_req_list).unwrap_or_default()
+}
+
+pub fn req_items_to_value(items: &[ReqItem]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|(s, t)| match t {
+                Some(t) => json!([s, t]),
+                None => json!([s, Value::Null]),
+            })
+            .collect(),
+    )
+}
+
+pub fn set_required_for_date(store: &Store, date: &str, items: &Value) -> Vec<ReqItem> {
+    let mut map = required_map(store);
+    let list = norm_req_list(items);
+    if list.is_empty() {
         map.remove(date);
     } else {
-        items.sort_unstable();
-        map.insert(
-            date.to_string(),
-            Value::Array(items.iter().map(|n| json!(*n)).collect()),
-        );
+        map.insert(date.to_string(), req_items_to_value(&list));
     }
     store.set(
         "homework_required",
         &serde_json::to_string(&Value::Object(map)).unwrap_or_default(),
     );
-    items
+    list
 }
 
 pub fn count_submitted(data: &HwData, date: &Date, required: &[usize]) -> usize {
@@ -278,12 +331,12 @@ pub fn count_submitted(data: &HwData, date: &Date, required: &[usize]) -> usize 
     count
 }
 
-// ---------- 作业种类（第四维，侧车存储） ----------
-// 位压缩的主数据仍是 [天][学生][学科] 一 bit，不动老格式；
-// "种类"单独存在 homework_types（明文 JSON），形如：
-//   { "2026-11-27": { "23": { "0": [0,2] } } }
-// 含义：某天、某学生、某学科，已经交过的种类下标。
-// 学科 bit 的语义：该科所有种类都交齐了才置 1（没配种类时就等于旧行为）。
+// ---------- 作业种类（第四维）：分科定宽位图，与 JS / Python 逐字节一致 ----------
+// widths[s] = ceil(该科种类数 / 8)；prefix[s] = sum(widths[0..s-1])；stride = sum(widths)
+// 偏移 = sid * stride + prefix[subject]；格内第 i 种 = bit (i & 7)，落在 byte (i >> 3)
+// 存储（键 homework_types，明文 JSON）：
+//   { "__v": 2, "__w": [...], "__n": [...], "__s": 52, "days": { dkey: base64 } }
+// 兼容旧格式 { dkey: { sid: { subject: [typeIdx] } } }，读取时自动转换。
 
 pub fn types_of(meta: &Value, subject: usize) -> Vec<String> {
     meta.get("types")
@@ -299,83 +352,379 @@ pub fn types_of(meta: &Value, subject: usize) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn load_type_sets(store: &Store) -> Value {
-    let raw = store.get("homework_types").unwrap_or_default();
-    if raw.trim().is_empty() {
-        return json!({});
+pub fn type_widths_from_meta(meta: &Value, subject_count: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut widths = Vec::with_capacity(subject_count);
+    let mut counts = Vec::with_capacity(subject_count);
+    for s in 0..subject_count {
+        let c = types_of(meta, s).len();
+        counts.push(c);
+        widths.push(if c == 0 { 0 } else { (c + 7) / 8 });
     }
-    serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+    (widths, counts)
 }
 
-pub fn save_type_sets(store: &Store, value: &Value) {
-    store.set(
-        "homework_types",
-        &serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string()),
-    );
+pub struct TypeStore {
+    pub widths: Vec<usize>,
+    pub counts: Vec<usize>,
+    pub prefix: Vec<usize>,
+    pub stride: usize,
+    pub students: usize,
+    pub days: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+pub fn empty_type_store(widths: &[usize], counts: &[usize], students: usize) -> TypeStore {
+    let mut prefix = vec![0usize; widths.len()];
+    for i in 1..widths.len() {
+        prefix[i] = prefix[i - 1] + widths[i - 1];
+    }
+    let stride: usize = widths.iter().sum();
+    TypeStore {
+        widths: widths.to_vec(),
+        counts: counts.to_vec(),
+        prefix,
+        stride,
+        students,
+        days: std::collections::BTreeMap::new(),
+    }
+}
+
+pub fn repack_type_store(src: TypeStore, dst: &mut TypeStore) {
+    if src.stride == 0 {
+        return;
+    }
+    if src.widths == dst.widths && src.students == dst.students {
+        dst.days = src.days;
+        return;
+    }
+    let rows = src.students.min(dst.students);
+    for (dkey, buf) in src.days {
+        let mut out = vec![0u8; dst.students * dst.stride];
+        for sid in 0..rows {
+            for s in 0..src.widths.len().min(dst.widths.len()) {
+                let w = (src.widths[s]).min(dst.widths[s]);
+                if w == 0 {
+                    continue;
+                }
+                let from = sid * src.stride + src.prefix[s];
+                let to = sid * dst.stride + dst.prefix[s];
+                if from + w > buf.len() {
+                    continue;
+                }
+                out[to..to + w].copy_from_slice(&buf[from..from + w]);
+            }
+        }
+        dst.days.insert(dkey, out);
+    }
+}
+
+pub fn load_type_sets(store: &Store, meta: Option<&Value>, students: usize) -> TypeStore {
+    let raw = store.get("homework_types").unwrap_or_default();
+    let parsed: Option<Value> = if raw.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str(&raw).ok()
+    };
+
+    let (widths, counts) = if let Some(m) = meta {
+        type_widths_from_meta(m, m.get("subjectCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    } else if let Some(p) = &parsed {
+        let w: Vec<usize> = p
+            .get("__w")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).map(|n| n as usize).collect())
+            .unwrap_or_default();
+        let c: Vec<usize> = p
+            .get("__n")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).map(|n| n as usize).collect())
+            .unwrap_or_else(|| w.iter().map(|x| x * 8).collect());
+        (w, c)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let rows = if students > 0 {
+        students
+    } else {
+        parsed
+            .as_ref()
+            .and_then(|p| p.get("__s"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize
+    };
+    let mut out = empty_type_store(&widths, &counts, rows);
+    let parsed = match parsed {
+        Some(Value::Object(_)) => parsed.unwrap(),
+        _ => return out,
+    };
+
+    // 新格式
+    if parsed.get("__v").and_then(|v| v.as_u64()) == Some(2) {
+        let old_w: Vec<usize> = parsed
+            .get("__w")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).map(|n| n as usize).collect())
+            .unwrap_or_default();
+        let old_c: Vec<usize> = parsed
+            .get("__n")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).map(|n| n as usize).collect())
+            .unwrap_or_else(|| old_w.iter().map(|x| x * 8).collect());
+        let old_rows = parsed.get("__s").and_then(|v| v.as_u64()).unwrap_or(rows as u64) as usize;
+        let mut old = empty_type_store(&old_w, &old_c, old_rows);
+        if let Some(days) = parsed.get("days").and_then(|v| v.as_object()) {
+            use base64::engine::general_purpose::STANDARD as B64;
+            use base64::Engine;
+            for (k, v) in days {
+                if let Some(sv) = v.as_str() {
+                    if let Ok(bytes) = B64.decode(sv) {
+                        old.days.insert(k.clone(), bytes);
+                    }
+                }
+            }
+        }
+        repack_type_store(old, &mut out);
+        return out;
+    }
+
+    // 旧格式：{ dkey: { sid: { subject: [typeIdx] } } }
+    if let Some(obj) = parsed.as_object() {
+        for (dkey, day) in obj {
+            if dkey.len() != 10 {
+                continue;
+            }
+            let day = match day.as_object() {
+                Some(d) => d,
+                None => continue,
+            };
+            for (sid_key, row) in day {
+                let sid: usize = match sid_key.trim().parse() {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                };
+                let row = match row.as_object() {
+                    Some(r) => r,
+                    None => continue,
+                };
+                for (subj_key, list) in row {
+                    let subj: usize = match subj_key.trim().parse() {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    if let Some(arr) = list.as_array() {
+                        let idxs: Vec<usize> = arr
+                            .iter()
+                            .filter_map(|x| x.as_u64())
+                            .map(|n| n as usize)
+                            .collect();
+                        type_mark(&mut out, dkey, sid, subj, &idxs);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn save_type_sets(store: &Store, ts: &TypeStore) {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    let mut days = Map::new();
+    for (dkey, buf) in &ts.days {
+        days.insert(dkey.clone(), json!(B64.encode(buf)));
+    }
+    let value = json!({
+        "__v": 2,
+        "__w": ts.widths,
+        "__n": ts.counts,
+        "__s": ts.students,
+        "days": Value::Object(days),
+    });
+    store.set("homework_types", &serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string()));
 }
 
 /// 取某天某生某科已交种类下标
-pub fn type_set_for(root: &Value, date: &str, sid: usize, subject: usize) -> Vec<usize> {
-    root.get(date)
-        .and_then(|d| d.get(sid.to_string()))
-        .and_then(|s| s.get(subject.to_string()))
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_i64()).filter(|n| *n >= 0).map(|n| n as usize).collect())
-        .unwrap_or_default()
-}
-
-/// 把种类下标写进侧车（合并）
-pub fn type_mark(root: &mut Value, date: &str, sid: usize, subject: usize, idxs: &[usize]) {
-    let mut list: Vec<usize> = type_set_for(root, date, sid, subject);
-    for i in idxs {
-        if !list.contains(i) {
-            list.push(*i);
+pub fn type_set_for(ts: &TypeStore, dkey: &str, sid: usize, subject: usize) -> Vec<usize> {
+    if ts.stride == 0 {
+        return Vec::new();
+    }
+    let buf = match ts.days.get(dkey) {
+        Some(b) => b,
+        None => return Vec::new(),
+    };
+    let w = ts.widths.get(subject).copied().unwrap_or(0);
+    if w == 0 {
+        return Vec::new();
+    }
+    let base = sid * ts.stride + ts.prefix[subject];
+    if base + w > buf.len() {
+        return Vec::new();
+    }
+    let limit_w = w * 8;
+    let limit = ts.counts.get(subject).copied().unwrap_or(limit_w).min(limit_w);
+    let mut out = Vec::new();
+    for i in 0..limit {
+        if (buf[base + (i >> 3)] >> (i & 7)) & 1 == 1 {
+            out.push(i);
         }
     }
-    list.sort_unstable();
-
-    if !root.is_object() {
-        *root = json!({});
-    }
-    let day = root
-        .as_object_mut()
-        .unwrap()
-        .entry(date.to_string())
-        .or_insert_with(|| json!({}));
-    if !day.is_object() {
-        *day = json!({});
-    }
-    let stu = day
-        .as_object_mut()
-        .unwrap()
-        .entry(sid.to_string())
-        .or_insert_with(|| json!({}));
-    if !stu.is_object() {
-        *stu = json!({});
-    }
-    stu.as_object_mut().unwrap().insert(
-        subject.to_string(),
-        Value::Array(list.iter().map(|n| json!(*n)).collect()),
-    );
+    out
 }
 
-/// 某天某科「一共有多少条要交」（学生数 × 该科种类数，未配种类算 1）
-pub fn required_total(meta: &Value, student_count: usize, required: &[usize]) -> usize {
+/// 把种类下标写进位图（合并）
+pub fn type_mark(ts: &mut TypeStore, dkey: &str, sid: usize, subject: usize, idxs: &[usize]) {
+    if ts.stride == 0 || sid >= ts.students {
+        return;
+    }
+    let w = ts.widths.get(subject).copied().unwrap_or(0);
+    if w == 0 {
+        return;
+    }
+    let need = ts.students * ts.stride;
+    let buf = ts.days.entry(dkey.to_string()).or_insert_with(|| vec![0u8; need]);
+    if buf.len() != need {
+        let mut next = vec![0u8; need];
+        let n = buf.len().min(need);
+        next[0..n].copy_from_slice(&buf[0..n]);
+        *buf = next;
+    }
+    let base = sid * ts.stride + ts.prefix[subject];
+    let limit_w = w * 8;
+    let limit = ts.counts.get(subject).copied().unwrap_or(limit_w).min(limit_w);
+    for i in idxs {
+        if *i >= limit {
+            continue;
+        }
+        buf[base + (i >> 3)] |= 1 << (i & 7);
+    }
+}
+
+/// 布置作业时把选中作业项的已交位清掉（种类位单独存，不清会留下旧提交）
+pub fn reset_type_bits_for_date(
+    store: &Store,
+    meta: Option<&Value>,
+    date: &str,
+    items: &[ReqItem],
+    students: usize,
+) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let mut ts = load_type_sets(store, meta, students);
+    if ts.stride == 0 {
+        return 0;
+    }
+    let buf = match ts.days.get_mut(date) {
+        Some(b) => b,
+        None => return 0,
+    };
+    for (subject, type_id) in items {
+        let w = ts.widths.get(*subject).copied().unwrap_or(0);
+        if w == 0 {
+            continue;
+        }
+        let limit = ts.counts.get(*subject).copied().unwrap_or(w * 8).min(w * 8);
+        for sid in 1..ts.students {
+            let base = sid * ts.stride + ts.prefix[*subject];
+            match type_id {
+                None => {
+                    for t in 0..limit {
+                        buf[base + (t >> 3)] &= !(1 << (t & 7));
+                    }
+                }
+                Some(t) if *t < limit => {
+                    buf[base + (t >> 3)] &= !(1 << (t & 7));
+                }
+                _ => {}
+            }
+        }
+    }
+    save_type_sets(store, &ts);
+    items.len()
+}
+
+/// 某天应交条数 = 学生数 × Σ(每项计数；整科 = 该科种类数，未配种类算 1)
+pub fn required_total(meta: &Value, student_count: usize, required: &[ReqItem]) -> usize {
     let mut per_student = 0usize;
-    for s in required {
-        let n = types_of(meta, *s).len();
+    for (subject, type_id) in required {
+        if type_id.is_some() {
+            per_student += 1;
+            continue;
+        }
+        let n = types_of(meta, *subject).len();
         per_student += if n == 0 { 1 } else { n };
     }
     student_count * per_student
 }
 
 /// 已交条数（种类级；没配种类按学科 bit 算 1）
+/// 某学生某一项作业（科目·种类）在指定日期是否已交。项级 UI 靠它精确置灰。
+pub fn item_submitted(
+    data: &HwData,
+    meta: &Value,
+    type_sets: &TypeStore,
+    date: &Date,
+    sid: usize,
+    subject: usize,
+    type_id: Option<usize>,
+) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let from = date_from_of(data);
+    let idx = (*date - from).num_days();
+    if idx < 0 || idx as usize >= data.len() {
+        return false;
+    }
+    let dkey = iso_date(date);
+    let day = &data[idx as usize];
+    let row: &[u8] = if sid < day.len() { &day[sid] } else { &[] };
+    let types = types_of(meta, subject);
+    if types.is_empty() {
+        return subject < row.len() && row[subject] == 1;
+    }
+    let done = type_set_for(type_sets, &dkey, sid, subject);
+    // type_id 为 None = 这一科没细分种类，整科交齐才算这一项交了
+    match type_id {
+        None => (0..types.len()).all(|i| done.contains(&i)),
+        Some(t) => done.contains(&t),
+    }
+}
+
+/// 当天「每人每项」的已交矩阵：{ 学号: [与 items 一一对应的 bool] }
+pub fn item_marks_for_date(
+    data: &HwData,
+    meta: &Value,
+    type_sets: &TypeStore,
+    date: &Date,
+    items: &[ReqItem],
+) -> Value {
+    let mut marks = serde_json::Map::new();
+    if data.is_empty() || items.is_empty() {
+        return Value::Object(marks);
+    }
+    let from = date_from_of(data);
+    let idx = (*date - from).num_days();
+    if idx < 0 || idx as usize >= data.len() {
+        return Value::Object(marks);
+    }
+    let day = &data[idx as usize];
+    for sid in 1..day.len() {
+        let row: Vec<Value> = items
+            .iter()
+            .map(|(s, t)| json!(item_submitted(data, meta, type_sets, date, sid, *s, *t)))
+            .collect();
+        marks.insert(sid.to_string(), Value::Array(row));
+    }
+    Value::Object(marks)
+}
+
 pub fn count_submitted_typed(
     data: &HwData,
     meta: &Value,
-    type_sets: &Value,
+    type_sets: &TypeStore,
     date: &Date,
-    required: &[usize],
+    required: &[ReqItem],
 ) -> usize {
     if data.is_empty() || required.is_empty() {
         return 0;
@@ -389,21 +738,130 @@ pub fn count_submitted_typed(
     let day = &data[idx as usize];
     let mut count = 0;
     for sid in 1..day.len() {
-        for s in required {
-            let types = types_of(meta, *s);
+        for (subject, type_id) in required {
+            let types = types_of(meta, *subject);
             if types.is_empty() {
-                if *s < day[sid].len() && day[sid][*s] == 1 {
+                if *subject < day[sid].len() && day[sid][*subject] == 1 {
                     count += 1;
                 }
             } else {
-                count += type_set_for(type_sets, &date_key, sid, *s)
-                    .into_iter()
-                    .filter(|i| *i < types.len())
-                    .count();
+                let done = type_set_for(type_sets, &date_key, sid, *subject);
+                match type_id {
+                    None => count += done.into_iter().filter(|i| *i < types.len()).count(),
+                    Some(t) => {
+                        if done.contains(t) {
+                            count += 1;
+                        }
+                    }
+                }
             }
         }
     }
     count
+}
+
+/// 北京时间的今天（UTC+8）
+pub fn bj_today_key() -> String {
+    let now = chrono::Utc::now() + chrono::Duration::hours(8);
+    format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day())
+}
+
+pub struct SwipeResult {
+    pub changed: bool,
+    pub no_required: bool,
+    pub not_required: bool,
+    pub date: String,
+    pub items: Vec<ReqItem>,
+}
+
+/// 刷卡：卡本身绑死了「学号 + 科目 + 种类」，直接拿这一格去登记。
+/// type_id < 0 表示这张卡只绑到科目，整科记 1。
+pub fn submit_swipe(
+    store: &Store,
+    password: &str,
+    sid: usize,
+    subject_id: i64,
+    type_id: i64,
+) -> Result<SwipeResult, String> {
+    let mut data = match hw_load(store, password) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Err("作业系统尚未初始化".to_string()),
+        Err(_) => return Err("密码错误".to_string()),
+    };
+    if data.is_empty() || data[0].is_empty() || data[0][0].is_empty() {
+        return Err("作业系统尚未初始化".to_string());
+    }
+
+    let day = data.len() - 1; // 最后一行 = 今天
+    let students = data[day].len();
+    let subjects = data[day][0].len();
+    if sid == 0 || sid >= students {
+        return Err(format!("无效的学生ID: {}", sid));
+    }
+
+    let date = bj_today_key();
+    let meta = match store.get("homework_meta") {
+        Some(raw) if !raw.is_empty() => serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({})),
+        _ => json!({}),
+    };
+    let items = required_for_date(store, &date);
+    if items.is_empty() {
+        return Ok(SwipeResult {
+            changed: false,
+            no_required: true,
+            not_required: false,
+            date,
+            items,
+        });
+    }
+
+    if subject_id < 0 || subject_id as usize >= subjects {
+        return Err("这张卡绑的科目超出范围".to_string());
+    }
+    let s = subject_id as usize;
+    let t = type_id;
+
+    let hit = if t >= 0 {
+        items.iter().any(|(a, b)| *a == s && (b.is_none() || b == &Some(t as usize)))
+    } else {
+        items.iter().any(|(a, _)| *a == s)
+    };
+    if !hit {
+        return Ok(SwipeResult {
+            changed: false,
+            no_required: false,
+            not_required: true,
+            date,
+            items,
+        });
+    }
+
+    let mut type_sets = load_type_sets(store, Some(&meta), students);
+    let subject_types = types_of(&meta, s);
+    let mut changed = false;
+
+    if t < 0 || subject_types.is_empty() {
+        changed = data[day][sid][s] != 1;
+        data[day][sid][s] = 1;
+    } else {
+        let before = type_set_for(&type_sets, &date, sid, s);
+        changed = !before.contains(&(t as usize));
+        if changed {
+            type_mark(&mut type_sets, &date, sid, s, &[t as usize]);
+            let after = type_set_for(&type_sets, &date, sid, s);
+            let all_done = (0..subject_types.len()).all(|i| after.contains(&i));
+            data[day][sid][s] = if all_done { 1 } else { 0 };
+        }
+    }
+
+    if !hw_save(store, &data, password) {
+        return Err("保存失败".to_string());
+    }
+    if type_sets.stride > 0 {
+        save_type_sets(store, &type_sets);
+    }
+
+    Ok(SwipeResult { changed, no_required: false, not_required: false, date, items })
 }
 
 // ---------- 登记一次提交（学科 + 可选种类） ----------
@@ -460,7 +918,7 @@ pub fn hw_submit(
         _ => json!({}),
     };
     let subject_types = types_of(&meta, subject_id);
-    let mut type_sets = load_type_sets(store);
+    let mut type_sets = load_type_sets(store, Some(&meta), actual_students);
     let mut changed = !was_set;
 
     if subject_types.is_empty() {
@@ -487,7 +945,9 @@ pub fn hw_submit(
     if !hw_save(store, &data, password) {
         return Err("保存失败".to_string());
     }
-    save_type_sets(store, &type_sets);
+    if type_sets.stride > 0 {
+        save_type_sets(store, &type_sets);
+    }
 
     Ok((changed, type_set_for(&type_sets, date_str, sid, subject_id)))
 }

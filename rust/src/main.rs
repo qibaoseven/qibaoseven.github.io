@@ -18,6 +18,7 @@ mod routes_homework;
 mod routes_journal;
 mod store;
 mod template;
+mod uuids;
 
 use std::fs;
 use std::io::Write;
