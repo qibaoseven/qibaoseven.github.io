@@ -1,5 +1,14 @@
 import Foundation
+// Linux 上 URLSession / HTTPURLResponse 在 FoundationNetworking 里；
+// 非 Darwin 平台没有 CryptoKit，用 swift-crypto 的同名 API 顶替。
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 
 struct ClassInfo: Decodable, Identifiable { let id: String; let name: String }
 
