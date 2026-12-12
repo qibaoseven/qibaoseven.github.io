@@ -192,10 +192,10 @@ USB-TTL（板上没有 USB-UART 桥，USB-C 只充电）。
 产物在仓库 worktree 之外：`/home/user/Doubao/chats/38457170842906370/.tmp/build-pcb/`，
 worktree 内只留源码与文档，`git status` 干净。
 
-| 布局 | FQBN / 优化 | 链接脚本 | IROM（flash 代码） | RAM 全局/静态 | IRAM | `.bin` 字节 | OTA 上限 | 结论 |
+| 布局 | FQBN / 优化 | 链接脚本 | IROM（flash 代码） | RAM 全局/静态 | 指令 RAM | `.bin` 字节 | OTA 上限 | 结论 |
 |---|---|---|---|---|---|---|---|---|
-| 1M64 | `esp8266:esp8266:generic:eesz=1M64`，`-Os -DMINI_UI` | `eagle.flash.1m64.ld` | 454,824 B | 39,224 / 80,192 B（48%） | 28,755 / 65,536 B（93%） | **497,008 B** | 481,280 B | 编译通过（rc=0），IROM 在上限内，余 26,456 B |
-| 4M1M | `esp8266:esp8266:generic:eesz=4M1M`，`-Os` | `eagle.flash.4m1m.ld` | 454,824 B | 39,224 / 80,192 B（48%） | 28,755 / 65,536 B（93%） | **497,008 B** | 1,044,480 B | 编译通过（rc=0），余量充足 |
+| 1M64 | `esp8266:esp8266:generic:eesz=1M64`，`-Os -DMINI_UI` | `eagle.flash.1m64.ld` | 454,824 B | 39,224 / 80,192 B（48%） | IRAM 代码段 28,755 B；指令 RAM 61,523 / 65,536 B（93%） | **497,008 B** | 481,280 B | 编译通过（rc=0），IROM 在上限内，余 26,456 B |
+| 4M1M | `esp8266:esp8266:generic:eesz=4M1M`，`-Os` | `eagle.flash.4m1m.ld` | 454,824 B | 39,224 / 80,192 B（48%） | IRAM 代码段 28,755 B；指令 RAM 61,523 / 65,536 B（93%） | **497,008 B** | 1,044,480 B | 编译通过（rc=0），余量充足 |
 
 说明：
 - 两个布局都真编出 `.bin`，链接阶段无 overflow / too big 报错。
