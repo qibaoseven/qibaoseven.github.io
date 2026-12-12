@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,6 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.EditCalendar
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Refresh
@@ -71,6 +73,10 @@ data class UiState(
     val required: RequiredToday? = null,
     val roster: List<Student> = emptyList(),
     val marks: Map<Int, Map<Int, Boolean>> = emptyMap(),
+    /** 作业配置（学生数/科目数/科目名/种类），布置作业要用 */
+    val meta: org.json.JSONObject? = null,
+    /** 每人每项是否已交，与 required.displayItems() 一一对应 */
+    val itemMarks: Map<Int, List<Boolean>> = emptyMap(),
     val message: String? = null,
 )
 
@@ -85,6 +91,8 @@ class MainViewModel : ViewModel() {
             val req = withContext(Dispatchers.IO) { Api.required() }
             val roster = withContext(Dispatchers.IO) { Api.roster() }
             val matrix = withContext(Dispatchers.IO) { Api.todayMatrix(reqOrToday(req)) }
+            val meta = withContext(Dispatchers.IO) { Api.meta() }
+            val imarks = withContext(Dispatchers.IO) { Api.itemMarks(reqOrToday(req)) }
             state = when (req) {
                 is Result.Err -> state.copy(loading = false, message = req.message)
                 is Result.Ok -> state.copy(
@@ -92,27 +100,77 @@ class MainViewModel : ViewModel() {
                     required = req.value,
                     roster = (roster as? Result.Ok)?.value ?: state.roster,
                     marks = (matrix as? Result.Ok)?.value ?: emptyMap(),
+                    meta = (meta as? Result.Ok)?.value ?: state.meta,
+                    itemMarks = (imarks as? Result.Ok)?.value ?: emptyMap(),
                     message = (roster as? Result.Err)?.message,
                 )
             }
         }
     }
 
-    fun submit(store: Store, student: Student, subjectId: Int) {
+    /** 按项登记：一项 = 科目 + 种类，跟网页端同一口径 */
+    fun submit(store: Store, student: Student, item: HwItem) {
         val date = state.required?.date ?: return
         store.applyToApi()
         viewModelScope.launch {
-            val r = withContext(Dispatchers.IO) { Api.submit(student.id, subjectId, date) }
+            val r = withContext(Dispatchers.IO) { Api.submit(student.id, item.subject, date, item.type) }
             when (r) {
                 is Result.Ok -> {
                     val changed = r.value.optBoolean("changed")
-                    state = state.copy(message = "已登记：${student.name} ${subjectName(subjectId)}" +
+                    state = state.copy(message = "已登记：${student.name} ${itemLabel(item)}" +
                         if (changed) "" else "（原本已交，未重复计分）")
                     refresh(store)
                 }
                 is Result.Err -> state = state.copy(message = "登记失败: ${r.message}")
             }
         }
+    }
+
+    /** 刷卡登记：只发 uid，服务端按卡绑定的那一格记 */
+    fun submitSwipe(store: Store, uid: String) {
+        store.applyToApi()
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) { Api.submitSwipe(uid) }
+            when (r) {
+                is Result.Ok -> {
+                    val changed = r.value.optBoolean("changed")
+                    state = state.copy(message = "刷卡登记成功" +
+                        if (changed) "" else "（这一项之前就交过了）")
+                    refresh(store)
+                }
+                is Result.Err -> state = state.copy(message = "刷卡登记失败: ${r.message}")
+            }
+        }
+    }
+
+    /** 布置作业：把选中的项写成当天应交清单 */
+    fun arrange(store: Store, date: String, items: List<HwItem>) {
+        val meta = state.meta
+        if (meta == null) { state = state.copy(message = "还没拿到作业配置，先刷新一下"); return }
+        if (items.isEmpty()) { state = state.copy(message = "请至少选择一项作业"); return }
+        store.applyToApi()
+        state = state.copy(loading = true)
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) { Api.arrange(date, items, meta) }
+            state = when (r) {
+                is Result.Ok -> state.copy(loading = false,
+                    message = "已布置 $date 的作业（${items.size} 项）")
+                is Result.Err -> state.copy(loading = false, message = "布置失败: ${r.message}")
+            }
+            refresh(store)
+        }
+    }
+
+    /** meta 摊平出的全部可选项，供布置界面多选 */
+    fun allItems(): List<HwItem> {
+        val req = state.required
+        val names = req?.subjectNames ?: return emptyList()
+        return HwItem.flatten(names, req.types)
+    }
+
+    fun itemLabel(item: HwItem): String {
+        val req = state.required ?: return "科目${item.subject}"
+        return item.label(req.subjectNames, req.types)
     }
 
     private fun reqOrToday(r: Result<RequiredToday>): String =
@@ -248,6 +306,7 @@ fun ConfigScreen(store: Store, onDone: () -> Unit) {
 }
 
 /** 顶部统计卡片：大数字 + 圆环 + 分科 chip */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun ProgressCard(req: RequiredToday, vm: MainViewModel) {
     val p = if (req.total > 0) req.submitted.toFloat() / req.total else 0f
@@ -278,11 +337,12 @@ private fun ProgressCard(req: RequiredToday, vm: MainViewModel) {
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                req.subjects.forEach { s ->
+            // 按项列出今天应交的作业（科目 · 种类）
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                req.displayItems().forEach { item ->
                     AssistChip(
                         onClick = {},
-                        label = { Text(vm.subjectName(s), style = MaterialTheme.typography.labelSmall) },
+                        label = { Text(vm.itemLabel(item), style = MaterialTheme.typography.labelSmall) },
                         shape = RoundedCornerShape(50),
                     )
                 }
@@ -303,6 +363,7 @@ fun MainScreen(store: Store, vm: MainViewModel, onConfig: () -> Unit, onDevice: 
 
     var target by remember { mutableStateOf<Student?>(null) }
     var query by remember { mutableStateOf("") }
+    var showArrange by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -312,7 +373,7 @@ fun MainScreen(store: Store, vm: MainViewModel, onConfig: () -> Unit, onDevice: 
                         Text(store.classId, style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold)
                         Text(
-                            state.required?.let { "${it.date} · 应交 ${it.subjects.size} 科" }
+                            state.required?.let { "${it.date} · 应交 ${it.displayItems().size} 项" }
                                 ?: if (state.loading) "加载中…" else "下拉刷新试试",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -320,6 +381,9 @@ fun MainScreen(store: Store, vm: MainViewModel, onConfig: () -> Unit, onDevice: 
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showArrange = true }) {
+                        Icon(Icons.Filled.EditCalendar, contentDescription = "布置作业")
+                    }
                     IconButton(onClick = { vm.refresh(store) }, enabled = !state.loading) {
                         if (state.loading) {
                             CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -403,15 +467,16 @@ fun MainScreen(store: Store, vm: MainViewModel, onConfig: () -> Unit, onDevice: 
             title = { Text("${t.id} ${t.name}") },
             text = {
                 Column {
-                    Text("点一门课记为已交；已交的科目会置灰。",
+                    Text("点一项作业记为已交；整科交齐的项会置灰。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(12.dp))
-                    state.required?.subjects?.forEach { s ->
-                        val already = state.marks[t.id]?.get(s) == true
-                        val name = vm.subjectName(s)
+                    state.required?.displayItems()?.forEach { item ->
+                        val idx = state.required?.displayItems()?.indexOf(item) ?: -1
+                        val already = idx >= 0 && state.itemMarks[t.id]?.getOrNull(idx) == true
+                        val name = vm.itemLabel(item)
                         Surface(
-                            onClick = { if (!already) { target = null; vm.submit(store, t, s) } },
+                            onClick = { if (!already) { target = null; vm.submit(store, t, item) } },
                             enabled = !already,
                             shape = RoundedCornerShape(12.dp),
                             color = if (already) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .5f)
@@ -438,15 +503,95 @@ fun MainScreen(store: Store, vm: MainViewModel, onConfig: () -> Unit, onDevice: 
             confirmButton = { TextButton(onClick = { target = null }) { Text("关闭") } }
         )
     }
+
+    if (showArrange) {
+        ArrangeDialog(
+            vm = vm,
+            initialDate = state.required?.date ?: java.time.LocalDate.now().toString(),
+            onDismiss = { showArrange = false },
+            onConfirm = { date, items ->
+                showArrange = false
+                vm.arrange(store, date, items)
+            }
+        )
+    }
+}
+
+/**
+ * 布置作业：把所有「科目 · 种类」摊平成一项一项勾选，
+ * 选中的项写成当天应交清单，并把这些项的提交位清 0。
+ */
+@Composable
+private fun ArrangeDialog(
+    vm: MainViewModel,
+    initialDate: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String, List<HwItem>) -> Unit,
+) {
+    var date by remember { mutableStateOf(initialDate) }
+    val all = remember(vm.state.required) { vm.allItems() }
+    val picked = remember { mutableStateListOf<HwItem>() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("布置作业") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = date, onValueChange = { date = it },
+                    label = { Text("日期 (YYYY-MM-DD)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+                if (all.isEmpty()) {
+                    Text("还没拿到作业配置，先刷新一下",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    Text("勾选今天要交的作业项（共 ${all.size} 项可选）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(6.dp))
+                    all.forEach { item ->
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    if (picked.contains(item)) picked.remove(item) else picked.add(item)
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = picked.contains(item),
+                                onCheckedChange = {
+                                    if (it) { if (!picked.contains(item)) picked.add(item) }
+                                    else picked.remove(item)
+                                }
+                            )
+                            Text(vm.itemLabel(item), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(date, picked.toList()) },
+                enabled = picked.isNotEmpty() && date.length == 10
+            ) { Text("布置 ${picked.size} 项") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
 }
 
 /** 学生一行：圆形学号 + 姓名 + 科目进度条 + 完成度 */
 @Composable
 private fun StudentRow(st: Student, state: UiState, vm: MainViewModel, onClick: () -> Unit) {
-    val marks = state.marks[st.id] ?: emptyMap()
-    val subjects = state.required?.subjects ?: emptyList()
-    val done = subjects.count { marks[it] == true }
-    val all = subjects.isNotEmpty() && done == subjects.size
+    // 一格 = 一项作业（科目·种类），不是科目
+    val items = state.required?.displayItems() ?: emptyList()
+    val marks = state.itemMarks[st.id] ?: emptyList()
+    val done = items.indices.count { marks.getOrNull(it) == true }
+    val all = items.isNotEmpty() && done == items.size
 
     Row(
         Modifier
@@ -483,11 +628,11 @@ private fun StudentRow(st: Student, state: UiState, vm: MainViewModel, onClick: 
             Text(st.name, fontWeight = FontWeight.SemiBold,
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (subjects.isNotEmpty()) {
+            if (items.isNotEmpty()) {
                 Spacer(Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    subjects.forEach { s ->
-                        val ok = marks[s] == true
+                    items.indices.forEach { i ->
+                        val ok = marks.getOrNull(i) == true
                         Box(
                             Modifier
                                 .size(width = 26.dp, height = 5.dp)
@@ -507,7 +652,7 @@ private fun StudentRow(st: Student, state: UiState, vm: MainViewModel, onClick: 
                 tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
         } else {
             Text(
-                if (subjects.isEmpty()) "—" else "$done/${subjects.size}",
+                if (items.isEmpty()) "—" else "$done/${items.size}",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

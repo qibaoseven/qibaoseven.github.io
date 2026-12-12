@@ -415,6 +415,44 @@ inline std::string uidHex(const js::Value& bytes) {
 inline int cmdUids(const Client& c) {
     js::Value v = c.get("/api/class/" + c.cfg.classId + "/uuids", true);
     js::Value data = loadClassData(c);
+    js::Value meta = c.meta();
+    const js::Value& names = meta["subjectNames"];
+    const js::Value& types = meta["types"];
+
+    // 三维绑卡：学号 → 科目 → 种类 → UID，一张卡对应一项作业
+    const js::Value& three = v["uuids3"];
+    if (three.isObj() && !three.o.empty()) {
+        int n = 0;
+        std::string body;
+        char line[512];
+        for (auto& sid : three.o) {
+            if (sid.first == "__legacy") {
+                for (auto& l : sid.second.o) {
+                    ++n;
+                    snprintf(line, sizeof line, "%-4s %-12s %-24s %s\n", l.first.c_str(),
+                             nameOf(data["scores"], l.first).c_str(),
+                             uidHex(l.second).c_str(), "（老卡，仅学号）");
+                    body += line;
+                }
+                continue;
+            }
+            for (auto& sj : sid.second.o) {
+                for (auto& tp : sj.second.o) {
+                    ++n;
+                    const hw::Item item{atoi(sj.first.c_str()), atoi(tp.first.c_str())};
+                    snprintf(line, sizeof line, "%-4s %-12s %-24s %s\n", sid.first.c_str(),
+                             nameOf(data["scores"], sid.first).c_str(),
+                             uidHex(tp.second).c_str(), item.label(names, types).c_str());
+                    body += line;
+                }
+            }
+        }
+        if (n == 0) { std::printf("（还没有绑定任何卡）\n"); return 0; }
+        std::printf("已绑定 %d 张卡（每张卡对应一项作业）\n", n);
+        std::printf("%s", body.c_str());
+        return 0;
+    }
+
     const js::Value& map = v["uuids"];
     if (!map.isObj() || map.o.empty()) { std::printf("（还没有绑定任何卡）\n"); return 0; }
     for (auto& kv : map.o) std::printf("%-4s %-12s %s\n", kv.first.c_str(),

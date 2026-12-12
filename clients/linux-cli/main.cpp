@@ -13,12 +13,14 @@
 #include <sstream>
 #include <iostream>
 #include <algorithm>
+#include <set>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include "http.hpp"
 #include "json.hpp"
+#include "hwitem.hpp"
 #include "sha256.h"
 
 using js::Value;
@@ -160,6 +162,47 @@ struct Client {
     Value allHomework() const { return get("/api/class/" + cfg.classId + "/homework", true); }
     Value meta() const { return get("/api/class/" + cfg.classId + "/homework/meta", true); }
 
+    // 当天「每人每项」的已交矩阵，项级展示靠它精确置灰
+    Value itemMarks(const std::string& date) const {
+        return get("/api/class/" + cfg.classId + "/homework/items?date=" + (date.empty() ? today() : date), true);
+    }
+
+    // 刷卡登记：一张卡绑死一格「学号 × 科目 × 种类」，只发 uid
+    Value submitSwipe(const std::string& uid) const {
+        Value b = Value::obj().set("uid", Value::str(uid));
+        return post("/api/class/" + cfg.classId + "/homework/update", b, true);
+    }
+
+    // 布置作业：按项登记当天应交清单。dayRows 是当天真实数据
+    // （后端 /day 整日覆盖写库，不带真实数据会把别人已交的刷掉）
+    Value arrange(const std::string& date, const std::vector<hw::Item>& items,
+                  int studentCount, int subjectCount, const Value& dayRows) const {
+        std::set<int> subjectKeys;
+        Value reqItems = Value::arr();
+        for (const auto& it : items) {
+            subjectKeys.insert(it.subject);
+            reqItems.push(it.toJson());
+        }
+        const int stuCount = studentCount > 0 ? studentCount : 1;
+        const int subjCount = subjectCount > 0 ? subjectCount : 1;
+        Value dayData = Value::arr();
+        for (int i = 0; i <= stuCount; ++i) {          // 0..stuCount，含 0 号哨兵行
+            const Value& src = dayRows.at((size_t)i);
+            Value row = Value::arr();
+            for (int sj = 0; sj < subjCount; ++sj) {
+                int v = src.at((size_t)sj).asInt();
+                if (subjectKeys.count(sj)) v = 0;      // 布置 = 记为未提交
+                row.push(Value::num(v));
+            }
+            dayData.push(row);
+        }
+        Value b = Value::obj()
+            .set("target_date", Value::str(date))
+            .set("day_data", dayData)
+            .set("required_items", reqItems);
+        return post("/api/class/" + cfg.classId + "/homework/day", b, true);
+    }
+
     Value submit(int studentId, int subjectId, int typeId, const std::string& date) const {
         Value b = Value::obj()
             .set("student_id", Value::num(studentId))
@@ -187,55 +230,59 @@ static void printProgress(int done, int total) {
 static void printRequired(const Value& req) {
     std::printf("日期: %s\n", req["date"].asStr().c_str());
     const Value& names = req["subjectNames"];
-    const Value& list = req["required"];
-    if (!list.isArr() || list.a.empty()) {
+    const Value& types = req["types"];
+    // 作业按项（科目·种类）来，不是按科目
+    const std::vector<hw::Item> items = hw::requiredItemsOf(req);
+    if (items.empty()) {
         std::printf("今天没有要交的作业。\n");
         return;
     }
-    std::printf("应交科目:");
-    for (size_t i = 0; i < list.a.size(); ++i) {
-        int idx = list.a[i].asInt();
-        std::string nm = names[std::to_string(idx)].asStr();
-        std::printf(" [%d]%s", idx, nm.empty() ? "?" : nm.c_str());
-    }
-    std::printf("\n");
+    std::printf("应交作业（%zu 项，下标可用于 submit --item / arrange --items）:\n", items.size());
+    for (size_t i = 0; i < items.size(); ++i)
+        std::printf("  [%zu] %-20s (%s)\n", i, items[i].label(names, types).c_str(), items[i].key().c_str());
     printProgress(req["submitted"].asInt(), req["total"].asInt());
+    if (req["itemsTotal"].asInt() > 0)
+        std::printf("按项统计: %d/%d 项\n", req["itemsSubmitted"].asInt(), req["itemsTotal"].asInt());
     std::printf("班级: %s · 学生 %d 人\n", req["class_id"].asStr().c_str(), req["studentCount"].asInt());
+}
+
+// 列出 meta 摊平出的全部可选作业项，布置作业前先看这个
+static void printAllItems(const Value& meta) {
+    const Value& names = meta["subjectNames"];
+    const Value& types = meta["types"];
+    const std::vector<hw::Item> all = hw::flattenItems(names, types);
+    if (all.empty()) { std::printf("还没初始化作业系统。\n"); return; }
+    std::printf("全部作业项（共 %zu 项）:\n", all.size());
+    for (size_t i = 0; i < all.size(); ++i)
+        std::printf("  [%zu] %-20s (%s)\n", i, all[i].label(names, types).c_str(), all[i].key().c_str());
 }
 
 static void printRosterWithToday(const Client& c) {
     Value req = c.required("");
     Value st  = c.students();
-    Value hw  = c.allHomework();
 
     const Value& names = st["students"];
     std::vector<std::pair<int, std::string>> roster;
     for (auto& kv : names.o) roster.push_back({atoi(kv.first.c_str()), kv.second.asStr()});
     std::sort(roster.begin(), roster.end());
 
-    std::vector<int> subjects;
-    for (auto& x : req["required"].a) subjects.push_back(x.asInt());
-
-    std::string from = hw["dateFrom"].asStr();
-    int dayIdx = from.empty() ? -1 : daysBetween(from, today());
-    const Value& data = hw["data"];
+    // 一列 = 一项作业（科目·种类）
+    const std::vector<hw::Item> items = hw::requiredItemsOf(req);
+    const Value& types = req["types"];
+    const Value im = c.itemMarks(req["date"].asStr());
+    const Value& marks = im["marks"];
 
     std::printf("%-6s %-10s", "学号", "姓名");
-    for (int s : subjects) std::printf(" %-8s", req["subjectNames"][std::to_string(s)].asStr().c_str());
+    for (size_t i = 0; i < items.size(); ++i)
+        std::printf(" %-8s", utf8Pad(items[i].label(req["subjectNames"], types), 8).c_str());
     std::printf("\n");
 
     int totalDone = 0, totalSlots = 0;
     for (auto& p : roster) {
         std::printf("%-6d %-10s", p.first, utf8Pad(p.second, 10).c_str());
-        for (int s : subjects) {
-            bool done = false;
-            if (dayIdx >= 0 && dayIdx < (int)data.a.size()) {
-                const Value& day = data.a[dayIdx];
-                if (p.first < (int)day.a.size()) {
-                    const Value& row = day.a[p.first];
-                    if (s < (int)row.a.size()) done = row.a[s].asInt() != 0;
-                }
-            }
+        const Value& row = marks[std::to_string(p.first)];
+        for (size_t i = 0; i < items.size(); ++i) {
+            const bool done = row.at(i).asBool();
             std::printf(" %-8s", done ? "✓" : "·");
             totalDone += done ? 1 : 0;
             totalSlots += 1;
@@ -256,7 +303,12 @@ static void usage() {
         "  openstu-cli classes                                           列出所有班级\n"
         "  openstu-cli status [--date YYYY-MM-DD]                        今日应交 + 进度\n"
         "  openstu-cli list                                              名册 × 今日科目矩阵\n"
-        "  openstu-cli submit <学号> --subject N [--type N] [--date D]    登记已交\n"
+        "  openstu-cli submit <学号> --subject N [--type N] [--date D]    登记已交（按科目）\n"
+        "  openstu-cli submit <学号> --item N [--date D]                  登记已交（按项，推荐）\n"
+        "  openstu-cli items                                             全部可选作业项（科目·种类）\n"
+        "  openstu-cli arrange --items 0,3:1 [--date D]                   布置作业（按项）\n"
+        "  openstu-cli arrange --all [--date D]                           布置全部项\n"
+        "  openstu-cli swipe <UID>                                        刷卡登记（卡自带学号·科目·种类）\n"
         "  openstu-cli watch [--interval 3]                              持续刷新进度\n"
         "  openstu-cli whoami                                            打印当前配置（不显示密码）\n\n"
         "班级数据 / 分数 / 金币（对应网页端「控制台 / 分数管理 / 金币系统 / 排名」）:\n"
@@ -309,6 +361,8 @@ static void usage() {
         "选项:\n"
         "  --subject 用索引（0 起），也可 --subject-name 语文\n"
         "  --type    作业种类索引（配了种类才有意义）\n"
+        "  --item    作业项下标（见 status / items），一项 = 科目 + 种类\n"
+        "  --items   布置用的项列表：下标或 科目:种类，逗号分隔；--all 表示全选\n"
         "  --json    机器可读输出\n");
 }
 
@@ -368,7 +422,7 @@ int main(int argc, char** argv) {
                              cmd == "classinfo" || cmd == "scores" || cmd == "score" || cmd == "gold" ||
                              cmd == "gacha" || cmd == "journal" || cmd == "journal-add" || cmd == "journal-export" ||
                              cmd == "logs" || cmd == "groups" || cmd == "types" || cmd == "init" ||
-                             cmd == "uid" || cmd == "uids";
+                             cmd == "uid" || cmd == "uids" || cmd == "items" || cmd == "arrange" || cmd == "swipe";
         if (!cfg.classId.empty() && !cfg.password.empty() && needCfg) {
             // 正常分支
         } else if (needCfg) {
@@ -395,6 +449,64 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        // 全部可选作业项（布置前先看这个）
+        if (cmd == "items") {
+            std::vector<std::string> pos;
+            auto f = parseFlags(argc, argv, pos);
+            Value meta = c.meta();
+            if (f.count("json")) { std::printf("%s\n", meta.dump().c_str()); return 0; }
+            printAllItems(meta);
+            return 0;
+        }
+
+        // 布置作业：按项写当天应交清单
+        if (cmd == "arrange") {
+            std::vector<std::string> pos;
+            auto f = parseFlags(argc, argv, pos);
+            const std::string date = f.count("date") ? f["date"] : today();
+            Value meta = c.meta();
+            const std::vector<hw::Item> all = hw::flattenItems(meta["subjectNames"], meta["types"]);
+            if (all.empty()) die("还没初始化作业系统，先跑 openstu-cli init");
+
+            std::vector<hw::Item> picked;
+            std::string err;
+            const std::string spec = f.count("items") ? f["items"] : (f.count("all") ? "all" : "");
+            if (spec.empty())
+                die("要用 --items 指定项（下标或 科目:种类，逗号分隔），或 --all 全选。先看 openstu-cli items");
+            if (!hw::parseItemList(spec, all, picked, err)) die(err);
+
+            // 后端 /day 整日覆盖写库：先拿当天真实数据，别把别人已交的刷掉
+            Value dayRows;
+            Value full = c.allHomework();
+            const std::string from = full["dateFrom"].asStr();
+            if (!from.empty()) {
+                const int idx = daysBetween(from, date);
+                if (idx >= 0 && idx < (int)full["data"].a.size()) dayRows = full["data"].a[idx];
+            }
+            Value r = c.arrange(date, picked, meta["studentCount"].asInt(),
+                                meta["subjectCount"].asInt(), dayRows);
+            if (f.count("json")) { std::printf("%s\n", r.dump().c_str()); return 0; }
+            std::printf("✓ 已布置 %s 的作业（%zu 项）\n", date.c_str(), picked.size());
+            for (const auto& it : picked)
+                std::printf("  · %s\n", it.label(meta["subjectNames"], meta["types"]).c_str());
+            return 0;
+        }
+
+        // 刷卡登记：只发 uid，服务端按卡绑定的那一格记
+        if (cmd == "swipe") {
+            std::vector<std::string> pos;
+            auto f = parseFlags(argc, argv, pos);
+            if (pos.empty()) die("用法: swipe <UID>   例: swipe 12:34:56:78:9A:BC:DE");
+            Value r = c.submitSwipe(pos[0]);
+            if (f.count("json")) { std::printf("%s\n", r.dump().c_str()); return 0; }
+            std::printf("✓ 学号 %d · %s · 科目 %d%s · %s\n",
+                        r["student_id"].asInt(), r["target_date"].asStr().c_str(),
+                        r["subject_id"].asInt(),
+                        r["type_id"].isNum() ? (" · 种类 " + r["type_id"].fmtNum()).c_str() : "",
+                        r["changed"].asBool() ? "已登记" : "这一项之前就交过了");
+            return 0;
+        }
+
         if (cmd == "submit") {
             std::vector<std::string> pos;
             auto f = parseFlags(argc, argv, pos);
@@ -404,6 +516,22 @@ int main(int argc, char** argv) {
 
             Value req = c.required(f.count("date") ? f["date"] : "");
             const Value& names = req["subjectNames"];
+
+            // --item：直接按「项」登记（项下标见 status / items），一项 = 科目 + 种类
+            if (f.count("item")) {
+                const std::vector<hw::Item> items = hw::requiredItemsOf(req);
+                char* end = nullptr;
+                const long idx = strtol(f["item"].c_str(), &end, 10);
+                if (end == f["item"].c_str() || *end != '\0' || idx < 0 || idx >= (long)items.size())
+                    die("非法的项下标，先看 openstu-cli status");
+                const hw::Item& it = items[(size_t)idx];
+                Value r = c.submit(sid, it.subject, it.type, f.count("date") ? f["date"] : "");
+                std::printf("✓ 学号 %d · %s · %s · %s\n",
+                            r["student_id"].asInt(), r["target_date"].asStr().c_str(),
+                            it.label(names, req["types"]).c_str(),
+                            r["changed"].asBool() ? "已登记" : "原本就已交（未重复计分）");
+                return 0;
+            }
 
             int subject = -1;
             if (f.count("subject")) subject = atoi(f["subject"].c_str());

@@ -331,9 +331,14 @@ void OpenStuMoreDialog::buildUi() {
         m_uidStudent->addItem(nameOf(sid4) + QStringLiteral(" (") + sid4 + QStringLiteral(")"), sid4);
     m_uidHex = new QLineEdit(uidPage);
     m_uidHex->setPlaceholderText(QStringLiteral("UID：12:34:56:78:9A:BC:DE 或 123456789ABCDE"));
+    // 绑的是「科目 · 种类」这一项，一张卡对应一项作业
+    m_uidItem = new QComboBox(uidPage);
+    m_uidItem->addItem(QStringLiteral("只绑学号"), QString());
+    fillUidItems();
     auto* bBind = new QPushButton(QStringLiteral("➕ 绑定这个 UID"), uidPage);
     connect(bBind, &QPushButton::clicked, this, &OpenStuMoreDialog::bindUid);
-    uRow->addWidget(m_uidStudent); uRow->addWidget(m_uidHex); uRow->addWidget(bBind);
+    uRow->addWidget(m_uidStudent); uRow->addWidget(m_uidHex);
+    uRow->addWidget(m_uidItem); uRow->addWidget(bBind);
     uv->addLayout(uRow);
     m_uidView = new QPlainTextEdit(uidPage); m_uidView->setReadOnly(true);
     uv->addWidget(m_uidView);
@@ -545,7 +550,19 @@ void OpenStuMoreDialog::onSaved(bool ok, const QString& message) {
     }
 }
 
+/// 按 meta 把科目和种类摊平成一项一项，填进绑卡下拉
+void OpenStuMoreDialog::fillUidItems() {
+    if (!m_uidItem) return;
+    while (m_uidItem->count() > 1) m_uidItem->removeItem(1);
+    const QJsonObject names = m_meta.value("subjectNames").toObject();
+    const QJsonObject types = m_meta.value("types").toObject();
+    for (const auto& it : flattenHwItems(names, types))
+        m_uidItem->addItem(it.label(names, types), it.key());
+}
+
 void OpenStuMoreDialog::onMeta(const QJsonObject& meta) {
+    m_meta = meta;
+    fillUidItems();
     const QJsonObject types = meta.value("types").toObject();
     const QJsonObject names = meta.value("subjectNames").toObject();
     QStringList lines;
@@ -1295,18 +1312,51 @@ void OpenStuMoreDialog::completePunishment() {
 
 // ======================= 硬件登记 =======================
 void OpenStuMoreDialog::onUuids(const QJsonObject& uuids) {
-    const QJsonObject map = uuids.value("uuids").toObject();
-    QString s;
-    s += QStringLiteral("已绑定 %1 个学号\n\n").arg(map.size());
-    for (auto it = map.begin(); it != map.end(); ++it) {
-        QJsonArray bytes = it.value().toArray();
+    const QJsonObject names = m_meta.value("subjectNames").toObject();
+    const QJsonObject types = m_meta.value("types").toObject();
+    auto hexOf = [](const QJsonValue& v) -> QString {
         QString hex;
-        for (const QJsonValue& b : bytes) {
+        for (const QJsonValue& b : v.toArray()) {
             if (!hex.isEmpty()) hex += ':';
             hex += QString("%1").arg(b.toInt(), 2, 16, QLatin1Char('0')).toUpper();
         }
-        s += QStringLiteral("%1  %2  →  %3\n").arg(nameOf(it.key()), it.key(), hex);
+        return hex;
+    };
+
+    QString s;
+    const QJsonObject three = uuids.value("uuids3").toObject();
+    if (!three.isEmpty()) {
+        // 三维绑卡：学号 → 科目 → 种类 → UID，一格一张卡
+        int n = 0;
+        for (auto it = three.begin(); it != three.end(); ++it) {
+            if (it.key() == QLatin1String("__legacy")) {
+                const QJsonObject legacy = it.value().toObject();
+                for (auto l = legacy.begin(); l != legacy.end(); ++l) {
+                    ++n;
+                    s += QStringLiteral("%1  %2  →  %3（老卡，仅学号）\n")
+                             .arg(nameOf(l.key()), l.key(), hexOf(l.value()));
+                }
+                continue;
+            }
+            const QJsonObject bySubject = it.value().toObject();
+            for (auto sj = bySubject.begin(); sj != bySubject.end(); ++sj) {
+                const QJsonObject byType = sj.value().toObject();
+                for (auto tp = byType.begin(); tp != byType.end(); ++tp) {
+                    ++n;
+                    const HwItem item{sj.key().toInt(), tp.key().toInt()};
+                    s += QStringLiteral("%1  %2  →  %3  [%4]\n")
+                             .arg(nameOf(it.key()), it.key(), hexOf(tp.value()), item.label(names, types));
+                }
+            }
+        }
+        m_uidView->setPlainText(QStringLiteral("已绑定 %1 张卡（每张卡对应一项作业）\n\n").arg(n) + s);
+        return;
     }
+
+    const QJsonObject map = uuids.value("uuids").toObject();
+    s += QStringLiteral("已绑定 %1 个学号\n\n").arg(map.size());
+    for (auto it = map.begin(); it != map.end(); ++it)
+        s += QStringLiteral("%1  %2  →  %3\n").arg(nameOf(it.key()), it.key(), hexOf(it.value()));
     m_uidView->setPlainText(map.isEmpty() ? QStringLiteral("（还没有登记任何卡片）") : s);
 }
 
@@ -1314,8 +1364,21 @@ void OpenStuMoreDialog::bindUid() {
     const QString hex = m_uidHex->text().trimmed();
     const QString sid = m_uidStudent->currentData().toString();
     if (hex.isEmpty()) { m_uidMsg->setText(QStringLiteral("先刷卡或手填 UID")); return; }
-    m_api->addUid(hex, sid.toInt());
-    m_uidMsg->setText(QStringLiteral("正在绑定 %1 → %2").arg(hex).arg(nameOf(sid)));
+    // 一张卡绑死一格「学号 × 科目 × 种类」，刷卡时服务端直接按这一格登记
+    const QString itemKey = m_uidItem ? m_uidItem->currentData().toString() : QString();
+    int subjectId = -1, typeId = -1;
+    QString what = QStringLiteral("仅学号");
+    if (!itemKey.isEmpty()) {
+        bool ok = false;
+        const HwItem it = HwItem::fromKey(itemKey, &ok);
+        if (ok) {
+            subjectId = it.subject;
+            typeId = it.type;
+            what = it.label(m_meta.value("subjectNames").toObject(), m_meta.value("types").toObject());
+        }
+    }
+    m_api->addUid(hex, sid.toInt(), subjectId, typeId);
+    m_uidMsg->setText(QStringLiteral("正在绑定 %1 → %2 · %3").arg(hex).arg(nameOf(sid)).arg(what));
 }
 
 void OpenStuMoreDialog::onUidAdded(bool ok, const QString& message) {

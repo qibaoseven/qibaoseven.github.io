@@ -17,14 +17,116 @@ export interface RosterResp {
   students: Record<string, string>;
 }
 
+/**
+ * 一项作业 = 科目 + 种类。[科目, 种类]，种类为 null 表示这一科没配种类、整科算一项。
+ * 作业一直是按「项」布置和存储的，科目只是项的第一维。
+ */
+export type HwItem = (number | null)[];
+
+/** 选项值形如 "3:0"，没种类时是 "3:"，和网页端一致 */
+export function hwItemKey(item: HwItem): string {
+  const t = item.length > 1 ? item[1] : null;
+  return `${item[0]}:` + (t === null || t === undefined ? '' : `${t}`);
+}
+
+export function parseHwItemKey(value: string): HwItem | null {
+  const parts = value.split(':');
+  const subject = Number.parseInt(parts[0], 10);
+  if (Number.isNaN(subject)) return null;
+  const raw = parts.length > 1 ? parts[1] : '';
+  if (raw.length === 0) return [subject, null];
+  const type = Number.parseInt(raw, 10);
+  if (Number.isNaN(type)) return null;
+  return [subject, type];
+}
+
+export function hwItemSubject(item: HwItem): number { return item[0] as number; }
+
+export function hwItemType(item: HwItem): number {
+  const t = item.length > 1 ? item[1] : null;
+  return t === null || t === undefined ? -1 : t as number;
+}
+
+/** 项的显示名：「科目 · 种类」，没种类就只显示科目 */
+export function hwItemLabel(item: HwItem, names: Record<string, string>,
+                            types: Record<string, string[]>): string {
+  const s = hwItemSubject(item);
+  const t = hwItemType(item);
+  const sn = names[`${s}`] ?? `科目${s}`;
+  if (t < 0) return sn;
+  const list = types[`${s}`] ?? [];
+  return `${sn} · ${list[t] ?? `种类${t}`}`;
+}
+
+/** 把 meta 里的科目和种类摊平成一项一项，供布置时多选 */
+export function flattenHwItems(names: Record<string, string>,
+                               types: Record<string, string[]>): HwItem[] {
+  const out: HwItem[] = [];
+  const keys = Object.keys(names).map((k) => Number.parseInt(k, 10))
+    .filter((n) => !Number.isNaN(n)).sort((a, b) => a - b);
+  for (const s of keys) {
+    const list = types[`${s}`] ?? [];
+    if (list.length === 0) out.push([s, null]);
+    else for (let i = 0; i < list.length; i++) out.push([s, i]);
+  }
+  return out;
+}
+
+/** 后端 items 兼容 number / [s,t] / {s,t} 三种写法 */
+export function normHwItems(raw: Object[] | undefined): HwItem[] {
+  if (!raw) return [];
+  const out: HwItem[] = [];
+  for (const x of raw) {
+    if (typeof x === 'number') { out.push([x as number, null]); continue; }
+    if (Array.isArray(x)) {
+      const arr = x as Object[];
+      const s = arr[0] as number;
+      if (typeof s !== 'number' || s < 0) continue;
+      const t = arr.length > 1 ? arr[1] : null;
+      out.push([s, typeof t === 'number' && t >= 0 ? t as number : null]);
+      continue;
+    }
+    const o = x as Record<string, Object>;
+    const s = (o['s'] ?? o['subject']) as number;
+    if (typeof s !== 'number' || s < 0) continue;
+    const t = (o['t'] ?? o['type']) as number;
+    out.push([s, typeof t === 'number' && t >= 0 ? t as number : null]);
+  }
+  return out;
+}
+
 export interface RequiredResp {
   class_id: string;
   date: string;
   required: number[];
+  /** 项级清单：真正按项布置的结果 */
+  items?: Object[];
   subjectNames: Record<string, string>;
+  types?: Record<string, string[]>;
   studentCount: number;
   submitted: number;
   total: number;
+  /** 项级统计（submitted/total 是「人×科」格子数，给固件进度条用） */
+  itemsTotal?: number;
+  itemsSubmitted?: number;
+}
+
+/** 当天每人每项的已交矩阵 */
+export interface ItemMarksResp {
+  class_id: string;
+  date: string;
+  items: Object[];
+  subjectNames: Record<string, string>;
+  types: Record<string, string[]>;
+  studentCount: number;
+  marks: Record<string, boolean[]>;
+}
+
+/** 有种类配置时按项显示，否则退回科目 */
+export function requiredItems(r: RequiredResp): HwItem[] {
+  const items = normHwItems(r.items);
+  if (items.length > 0) return items;
+  return r.required.map((s): HwItem => [s, null]);
 }
 
 export interface HomeworkResp {
@@ -153,6 +255,14 @@ export class Api {
     return `${d.getFullYear()}-${mm}-${dd}`;
   }
 
+  /** 两个 YYYY-MM-DD 之间差几天 */
+  static dayIndex(from: string, to: string): number {
+    if (from.length === 0 || to.length === 0) return -1;
+    const a = new Date(from + 'T00:00:00');
+    const b = new Date(to + 'T00:00:00');
+    return Math.round((b.getTime() - a.getTime()) / 86400000);
+  }
+
   static async request(path: string, method: http.RequestMethod,
                                 body: string = '', auth: boolean = true): Promise<ApiResult> {
     const result = new ApiResult();
@@ -226,6 +336,76 @@ export class Api {
     const r = await Api.request(`/api/class/${Api.classId}/homework`, http.RequestMethod.GET);
     if (!r.ok()) throw new Error(Api.errorOf(r));
     return JSON.parse(r.body) as HomeworkResp;
+  }
+
+  /**
+   * 当天「每人每项」的已交状态。项级界面靠它精确置灰，
+   * 只看科目位会把没交的种类也当成已交。
+   */
+  static async itemMarks(date: string = ''): Promise<ItemMarksResp> {
+    const d = date.length > 0 ? date : Api.today();
+    const r = await Api.request(`/api/class/${Api.classId}/homework/items?date=${d}`, http.RequestMethod.GET);
+    if (!r.ok()) throw new Error(Api.errorOf(r));
+    return JSON.parse(r.body) as ItemMarksResp;
+  }
+
+  /**
+   * 布置作业：按项（科目·种类）登记当天应交清单。
+   * 后端 /day 是整日覆盖写库，所以必须先把当天所有人的真实数据取回来，
+   * 只把选中科目的提交位清 0，别人的记录原样保留。
+   */
+  static async arrange(date: string, items: HwItem[], studentCount: number,
+                       subjectCount: number): Promise<string> {
+    if (items.length === 0) throw new Error('请至少选择一项作业');
+    const stuCount = Math.max(1, studentCount);
+    const subjCount = Math.max(1, subjectCount);
+    const subjectKeys = new Set<number>(items.map((it) => hwItemSubject(it)));
+
+    // 先拉当天真实数据；拉不到就退化成全 0，至少不污染别人
+    let dayRows: number[][] | null = null;
+    try {
+      const full = await Api.allHomework();
+      if (full.dateFrom && full.data) {
+        const idx = Api.dayIndex(full.dateFrom, date);
+        if (idx >= 0 && idx < full.data.length) dayRows = full.data[idx];
+      }
+    } catch (e) {
+      dayRows = null;
+    }
+
+    const dayData: number[][] = [];
+    for (let i = 0; i <= stuCount; i++) {   // 0..stuCount，含 0 号哨兵行
+      const src = dayRows && i < dayRows.length ? dayRows[i] : null;
+      const row: number[] = [];
+      for (let s = 0; s < subjCount; s++) {
+        let v = src && s < src.length ? src[s] : 0;
+        if (subjectKeys.has(s)) v = 0;      // 布置 = 记为未提交
+        row.push(v);
+      }
+      dayData.push(row);
+    }
+
+    const payload: Record<string, Object> = {
+      'target_date': date,
+      'day_data': dayData,
+      'required_items': items
+    };
+    const r = await Api.request(`/api/class/${Api.classId}/homework/day`,
+      http.RequestMethod.POST, JSON.stringify(payload));
+    if (!r.ok()) throw new Error(Api.errorOf(r));
+    return r.body;
+  }
+
+  /**
+   * 刷卡登记：一张卡就绑死了一格「学号 × 科目 × 种类」，
+   * 只发 uid，服务端按卡自己查出该记哪一项，不用带科目和日期。
+   */
+  static async submitSwipe(uid: string): Promise<SubmitResp> {
+    const payload: Record<string, Object> = { 'uid': uid };
+    const r = await Api.request(`/api/class/${Api.classId}/homework/update`,
+      http.RequestMethod.POST, JSON.stringify(payload));
+    if (!r.ok()) throw new Error(Api.errorOf(r));
+    return JSON.parse(r.body) as SubmitResp;
   }
 
   static async submit(studentId: number, subjectId: number, date: string,

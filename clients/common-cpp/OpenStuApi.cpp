@@ -1,6 +1,7 @@
 #include "OpenStuApi.h"
 #include <QJsonDocument>
 #include <QDate>
+#include <QSet>
 
 OpenStuApi::OpenStuApi(QObject* parent) : QObject(parent) {
     m_net = new QNetworkAccessManager(this);
@@ -57,6 +58,7 @@ void OpenStuApi::get(const QString& path, bool auth, const QString& tag) {
         else if (tag == "required") emit requiredReady(doc.object());
         else if (tag == "roster")   emit rosterReady(doc.object());
         else if (tag == "homework") emit homeworkReady(doc.object());
+        else if (tag == "itemMarks") emit itemMarksReady(doc.object());
     });
 }
 
@@ -70,6 +72,11 @@ void OpenStuApi::post(const QString& path, const QJsonObject& body, bool auth, c
         }
         QJsonObject o = QJsonDocument::fromJson(reply->readAll()).object();
         if (tag == "submit") emit submitDone(o);
+        else if (tag == "arrange") {
+            const int n = o.value("items").toArray().size();
+            emit arrangeDone(true, QString("已布置 %1 的作业（%2 项）")
+                                       .arg(o.value("target_date").toString()).arg(n));
+        }
     });
 }
 
@@ -180,6 +187,56 @@ void OpenStuApi::submit(int studentId, int subjectId, int typeId, const QString&
     post("/api/class/" + m_classId + "/homework/update", body, true, "submit");
 }
 
+void OpenStuApi::submitItem(int studentId, const HwItem& item, const QString& date) {
+    submit(studentId, item.subject, item.type, date);
+}
+
+/// 刷卡登记：一张卡就绑死了一格「学号 × 科目 × 种类」，
+/// 只发 uid，服务端按卡自己查出该记哪一项，不用带科目和日期。
+void OpenStuApi::submitSwipe(const QString& uidHex) {
+    const QJsonObject body{{"uid", uidHex}};
+    post("/api/class/" + m_classId + "/homework/update", body, true, "submit");
+}
+
+void OpenStuApi::fetchItemMarks(const QString& date) {
+    const QString d = date.isEmpty() ? QDate::currentDate().toString("yyyy-MM-dd") : date;
+    get("/api/class/" + m_classId + "/homework/items?date=" + d, true, "itemMarks");
+}
+
+/// 布置作业：按项（科目·种类）登记当天应交清单。
+/// 后端 /day 是整日覆盖写库，所以必须带上当天所有人的真实数据，
+/// 只把选中科目的提交位清 0，别人的记录原样保留。
+void OpenStuApi::arrange(const QString& date, const QVector<HwItem>& items,
+                         int studentCount, int subjectCount, const QJsonArray& dayRows) {
+    if (items.isEmpty()) { emit arrangeDone(false, "请至少选择一项作业"); return; }
+    const int stuCount = qMax(1, studentCount);
+    const int subjCount = qMax(1, subjectCount);
+    QSet<int> subjectKeys;
+    QJsonArray reqItems;
+    for (const auto& it : items) {
+        subjectKeys.insert(it.subject);
+        reqItems.append(it.toJson());
+    }
+
+    QJsonArray dayData;
+    for (int i = 0; i <= stuCount; ++i) {          // 0..stuCount，含 0 号哨兵行
+        const QJsonArray src = (i < dayRows.size()) ? dayRows.at(i).toArray() : QJsonArray();
+        QJsonArray row;
+        for (int s = 0; s < subjCount; ++s) {
+            int v = (s < src.size()) ? src.at(s).toInt(0) : 0;
+            if (subjectKeys.contains(s)) v = 0;    // 布置 = 记为未提交
+            row.append(v);
+        }
+        dayData.append(row);
+    }
+
+    QJsonObject body;
+    body["target_date"] = date;
+    body["day_data"] = dayData;
+    body["required_items"] = reqItems;
+    post("/api/class/" + m_classId + "/homework/day", body, true, "arrange");
+}
+
 // ---- 硬件登记 ----
 void OpenStuApi::fetchUuids() {
     QNetworkReply* reply = m_net->get(makeRequest("/api/class/" + m_classId + "/uuids", true));
@@ -190,8 +247,11 @@ void OpenStuApi::fetchUuids() {
     });
 }
 
-void OpenStuApi::addUid(const QString& uidHex, int studentId) {
-    const QJsonObject body{{"uid", uidHex}, {"student_id", studentId}};
+void OpenStuApi::addUid(const QString& uidHex, int studentId, int subjectId, int typeId) {
+    QJsonObject body{{"uid", uidHex}, {"student_id", studentId}};
+    // 绑卡绑的是一格「学号 × 科目 × 种类」，一张卡就对应一项作业
+    if (subjectId >= 0) body["subject_id"] = subjectId;
+    if (typeId >= 0) body["type_id"] = typeId;
     QNetworkReply* reply = m_net->post(makeRequest("/api/class/" + m_classId + "/uuids/add", true),
                                        QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {

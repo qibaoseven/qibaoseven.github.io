@@ -8,6 +8,7 @@ struct OpenStuWatchApp: App {
 struct WatchRootView: View {
     @StateObject private var model = AppModel()
     @State private var showMore = false
+    @State private var showArrange = false
     @State private var push: (id: Int, name: String)?
 
     var body: some View {
@@ -30,9 +31,8 @@ struct WatchRootView: View {
                                 Text("\(st.id)").monospacedDigit()
                                 Text(st.name).lineLimit(1)
                                 Spacer()
-                                if let req = model.required {
-                                    let done = req.required.filter { model.marks[st.id]?[$0] == true }.count
-                                    Text("\(done)/\(req.required.count)").font(.caption2)
+                                if !model.todayItems.isEmpty {
+                                    Text("\(model.itemDoneCount(st.id))/\(model.todayItems.count)").font(.caption2)
                                 }
                             }
                         }
@@ -50,12 +50,16 @@ struct WatchRootView: View {
                 ToolbarItem(placement: .bottomBar) {
                     Button { showMore = true } label: { Image(systemName: "square.grid.2x2") }
                 }
+                ToolbarItem(placement: .bottomBar) {
+                    Button { showArrange = true } label: { Image(systemName: "calendar.badge.plus") }
+                }
             }
             .navigationDestination(item: $push) { st in
                 SubjectList(model: model, student: st)
             }
             .task { if model.configured { await model.refresh() } }
             .sheet(isPresented: $showMore) { MoreView(model: model) }
+            .sheet(isPresented: $showArrange) { ArrangeView(model: model) }
         }
     }
 }
@@ -66,14 +70,14 @@ struct SubjectList: View {
 
     var body: some View {
         List {
-            if let req = model.required {
-                ForEach(req.required, id: \.self) { s in
-                    let done = model.marks[student.id]?[s] == true
+            if !model.todayItems.isEmpty {
+                ForEach(Array(model.todayItems.enumerated()), id: \.element.key) { idx, item in
+                    let done = model.itemDone(student.id, idx)
                     Button {
-                        Task { await model.submit(student: student, subject: s) }
+                        Task { await model.submit(student: student, item: item) }
                     } label: {
                         HStack {
-                            Text(req.name(s))
+                            Text(model.itemLabel(item))
                             Spacer()
                             if done { Image(systemName: "checkmark").foregroundStyle(.green) }
                         }

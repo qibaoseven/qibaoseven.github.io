@@ -8,6 +8,7 @@ struct IOSRootView: View {
     @State private var showSettings = false
     @State private var showDevice = false
     @State private var showMore = false
+    @State private var showArrange = false
 
     var body: some View {
         NavigationStack {
@@ -19,6 +20,7 @@ struct IOSRootView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         Button("刷新") { Task { await model.refresh() } }
+                        Button("布置作业") { showArrange = true }
                         Button("更多功能") { showMore = true }
                         Button("设备管理") { showDevice = true }
                         Button("设置") { showSettings = true }
@@ -28,15 +30,16 @@ struct IOSRootView: View {
             .sheet(isPresented: $showSettings) { SettingsView(model: model) }
             .sheet(isPresented: $showDevice) { DeviceView(model: model) }
             .sheet(isPresented: $showMore) { MoreView(model: model) }
+            .sheet(isPresented: $showArrange) { ArrangeView(model: model) }
             .confirmationDialog(target.map { "\($0.id) \($0.name) · 登记" } ?? "",
                                 isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }),
                                 titleVisibility: .visible) {
-                if let t = target, let req = model.required {
-                    ForEach(req.required, id: \.self) { s in
-                        let done = model.marks[t.id]?[s] == true
-                        Button("\(req.name(s))\(done ? "（已交）" : "")") {
+                if let t = target {
+                    ForEach(Array(model.todayItems.enumerated()), id: \.element.key) { idx, item in
+                        let done = model.itemDone(t.id, idx)
+                        Button("\(model.itemLabel(item))\(done ? "（已交）" : "")") {
                             target = nil
-                            Task { await model.submit(student: t, subject: s) }
+                            Task { await model.submit(student: t, item: item) }
                         }.disabled(done)
                     }
                     Button("取消", role: .cancel) { target = nil }
@@ -66,8 +69,8 @@ struct IOSRootView: View {
                         Text("已交 \(req.submitted)/\(req.total) · \(req.date)").font(.caption).foregroundStyle(.secondary)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack {
-                                ForEach(req.required, id: \.self) { s in
-                                    Text(req.name(s)).font(.caption)
+                                ForEach(req.displayItems) { item in
+                                    Text(req.label(item)).font(.caption)
                                         .padding(.horizontal, 10).padding(.vertical, 4)
                                         .background(Color.accentColor.opacity(0.15), in: Capsule())
                                 }
@@ -87,10 +90,11 @@ struct IOSRootView: View {
                             Text("\(st.id)").monospacedDigit().frame(width: 44, alignment: .leading)
                             Text(st.name)
                             Spacer()
-                            if let req = model.required {
-                                let done = req.required.filter { model.marks[st.id]?[$0] == true }.count
-                                Text("\(done)/\(req.required.count)").font(.caption)
-                                    .foregroundStyle(done == req.required.count ? .green : .secondary)
+                            if !model.todayItems.isEmpty {
+                                let all = model.todayItems.count
+                                let done = model.itemDoneCount(st.id)
+                                Text("\(done)/\(all)").font(.caption)
+                                    .foregroundStyle(done == all ? .green : .secondary)
                             }
                         }
                     }

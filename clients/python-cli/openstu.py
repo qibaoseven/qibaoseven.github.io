@@ -129,6 +129,152 @@ class Api:
     def required(self, d: str = "") -> dict:
         return self.call(f"/api/class/{self.class_id}/homework/required?date={d or today()}")
 
+    def all_homework(self) -> dict:
+        return self.call(f"/api/class/{self.class_id}/homework")
+
+    def item_marks(self, d: str = "") -> dict:
+        """当天「每人每项」的已交矩阵，项级展示靠它精确置灰"""
+        return self.call(f"/api/class/{self.class_id}/homework/items?date={d or today()}")
+
+    def submit(self, student_id: int, subject_id: int, d: str = "", type_id=None) -> dict:
+        """按项登记：一项 = 科目 + 种类，跟网页端同一口径"""
+        body = {"student_id": student_id, "target_date": d or today(), "subject_id": subject_id}
+        if type_id is not None and type_id >= 0:
+            body["type_id"] = type_id
+        return self.call(f"/api/class/{self.class_id}/homework/update", "POST", body)
+
+    def submit_swipe(self, uid: str) -> dict:
+        """刷卡登记：一张卡绑死一格「学号 × 科目 × 种类」，只发 uid"""
+        return self.call(f"/api/class/{self.class_id}/homework/update", "POST", {"uid": uid})
+
+    def arrange(self, d: str, items: list, student_count: int, subject_count: int,
+                day_rows=None) -> dict:
+        """布置作业：按项登记当天应交清单。
+        后端 /day 是整日覆盖写库，所以必须带上当天所有人的真实数据，
+        只把选中科目的提交位清 0，别人的记录原样保留。"""
+        if not items:
+            raise SystemExit("请至少选择一项作业")
+        stu = max(1, student_count)
+        subj = max(1, subject_count)
+        subject_keys = {it[0] for it in items}
+        day_data = []
+        for i in range(stu + 1):          # 0..stu，含 0 号哨兵行
+            src = day_rows[i] if day_rows and i < len(day_rows) else None
+            row = []
+            for sj in range(subj):
+                v = src[sj] if src and sj < len(src) else 0
+                if sj in subject_keys:
+                    v = 0                 # 布置 = 记为未提交
+                row.append(v)
+            day_data.append(row)
+        body = {"target_date": d, "day_data": day_data, "required_items": items}
+        return self.call(f"/api/class/{self.class_id}/homework/day", "POST", body)
+
+
+# ---------------- 作业按「项」= 科目 + 种类 ----------------
+# type 为 None 表示这一科没配种类，整科算一项。七个客户端同一口径。
+
+def item_key(item) -> str:
+    """选项键形如 "3:0"，没种类时是 "3:"，和网页端一致"""
+    s, t = item[0], (item[1] if len(item) > 1 else None)
+    return f"{s}:" + ("" if t is None else str(t))
+
+
+def item_label(item, names: dict, types: dict) -> str:
+    s, t = item[0], (item[1] if len(item) > 1 else None)
+    sn = names.get(str(s), f"科目{s}")
+    if t is None:
+        return sn
+    arr = types.get(str(s), [])
+    tn = arr[t] if 0 <= t < len(arr) else f"种类{t}"
+    return f"{sn} · {tn}"
+
+
+def parse_item_key(text: str):
+    parts = text.split(":")
+    try:
+        s = int(parts[0])
+    except ValueError:
+        return None
+    raw = parts[1] if len(parts) > 1 else ""
+    if raw == "":
+        return [s, None]
+    try:
+        return [s, int(raw)]
+    except ValueError:
+        return None
+
+
+def norm_items(raw) -> list:
+    """后端 items 兼容 number / [s,t] / {s,t} 三种写法"""
+    out = []
+    for x in raw or []:
+        if isinstance(x, (int, float)):
+            out.append([int(x), None])
+        elif isinstance(x, (list, tuple)) and x:
+            s = int(x[0])
+            if s < 0:
+                continue
+            t = x[1] if len(x) > 1 else None
+            out.append([s, int(t) if isinstance(t, (int, float)) and t >= 0 else None])
+        elif isinstance(x, dict):
+            s = x.get("s", x.get("subject"))
+            if not isinstance(s, (int, float)) or s < 0:
+                continue
+            t = x.get("t", x.get("type"))
+            out.append([int(s), int(t) if isinstance(t, (int, float)) and t >= 0 else None])
+    return out
+
+
+def flatten_items(names: dict, types: dict) -> list:
+    """把科目和种类摊平成一项一项，供布置时挑选"""
+    out = []
+    for s in sorted(int(k) for k in names if str(k).isdigit()):
+        arr = types.get(str(s), [])
+        if not arr:
+            out.append([s, None])
+        else:
+            out.extend([s, i] for i in range(len(arr)))
+    return out
+
+
+def required_items(req: dict) -> list:
+    """有种类配置时按项显示，否则退回科目"""
+    items = norm_items(req.get("items"))
+    if items:
+        return items
+    return [[s, None] for s in req.get("required", [])]
+
+
+def parse_item_list(text: str, all_items: list) -> list:
+    """逗号分隔："0,3:1"（下标或 科目:种类）；all / * 表示全选"""
+    if text in ("all", "*"):
+        return list(all_items)
+    out, seen = [], set()
+    for token in text.replace("，", ",").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if ":" in token:
+            it = parse_item_key(token)
+            if it is None:
+                raise SystemExit(f"非法的项: {token}")
+        else:
+            try:
+                idx = int(token)
+            except ValueError:
+                raise SystemExit(f"非法的项下标: {token}")
+            if idx < 0 or idx >= len(all_items):
+                raise SystemExit(f"非法的项下标: {token}")
+            it = all_items[idx]
+        key = item_key(it)
+        if key not in seen:
+            seen.add(key)
+            out.append(it)
+    if not out:
+        raise SystemExit("请至少选择一项作业")
+    return out
+
 
 def today() -> str:
     return date.today().isoformat()
@@ -219,9 +365,17 @@ def cmd_status(args):
     api = Api(load_config()); need_config(api)
     req = api.required(args.date)
     names = req.get("subjectNames", {})
-    subs = ", ".join(names.get(str(i), f"科目{i}") for i in req.get("required", []))
+    types = req.get("types", {})
+    items = required_items(req)
     print(f"{req.get('date')} · 已交 {req.get('submitted', 0)}/{req.get('total', 0)}")
-    print(f"今日应交: {subs or '（全交齐或无作业）'}")
+    if not items:
+        print("今日应交: （全交齐或无作业）")
+        return
+    print(f"应交作业（{len(items)} 项，下标可用于 submit --item / arrange --items）:")
+    for i, it in enumerate(items):
+        print(f"  [{i}] {item_label(it, names, types)}  ({item_key(it)})")
+    if req.get("itemsTotal"):
+        print(f"按项统计: {req.get('itemsSubmitted', 0)}/{req['itemsTotal']} 项")
 
 
 def cmd_list(args):
@@ -394,11 +548,121 @@ def cmd_init(args):
           (f"（{len(types)} 科配了种类）" if types else ""))
 
 
+def cmd_items(args):
+    """全部可选作业项（布置前先看这个）"""
+    api = Api(load_config()); need_config(api)
+    meta = api.meta()
+    names = meta.get("subjectNames", {})
+    types = meta.get("types", {})
+    all_items = flatten_items(names, types)
+    if not all_items:
+        print("还没初始化作业系统。"); return
+    print(f"全部作业项（共 {len(all_items)} 项）:")
+    for i, it in enumerate(all_items):
+        print(f"  [{i}] {item_label(it, names, types)}  ({item_key(it)})")
+
+
+def cmd_arrange(args):
+    """布置作业：按项写当天应交清单"""
+    api = Api(load_config()); need_config(api)
+    meta = api.meta()
+    names = meta.get("subjectNames", {})
+    types = meta.get("types", {})
+    all_items = flatten_items(names, types)
+    if not all_items:
+        raise SystemExit("还没初始化作业系统，先跑 init")
+    spec = args.items or ("all" if args.all else "")
+    if not spec:
+        raise SystemExit("要用 --items 指定项（下标或 科目:种类，逗号分隔），或 --all 全选。先看 items")
+    picked = parse_item_list(spec, all_items)
+
+    d = args.date or today()
+    # 后端 /day 整日覆盖写库：先拿当天真实数据，别把别人已交的刷掉
+    day_rows = None
+    full = api.all_homework()
+    frm = full.get("dateFrom") or ""
+    if frm:
+        idx = (date.fromisoformat(d) - date.fromisoformat(frm)).days
+        data = full.get("data") or []
+        if 0 <= idx < len(data):
+            day_rows = data[idx]
+    api.arrange(d, picked, meta.get("studentCount", 1), meta.get("subjectCount", 1), day_rows)
+    print(f"✓ 已布置 {d} 的作业（{len(picked)} 项）")
+    for it in picked:
+        print(f"  · {item_label(it, names, types)}")
+
+
+def cmd_submit(args):
+    """按项登记已交"""
+    api = Api(load_config()); need_config(api)
+    req = api.required(args.date)
+    names = req.get("subjectNames", {})
+    types = req.get("types", {})
+    items = required_items(req)
+
+    if args.item is not None:
+        if args.item < 0 or args.item >= len(items):
+            raise SystemExit("非法的项下标，先看 status")
+        it = items[args.item]
+    elif args.subject is not None:
+        it = [args.subject, args.type]
+    else:
+        raise SystemExit("要用 --item 指定项下标（见 status），或 --subject/--type")
+
+    r = api.submit(args.student, it[0], args.date, it[1])
+    tail = "已登记" if r.get("changed") else "原本就已交（未重复计分）"
+    print(f"✓ 学号 {r.get('student_id')} · {r.get('target_date')} · "
+          f"{item_label(it, names, types)} · {tail}")
+
+
+def cmd_swipe(args):
+    """刷卡登记：只发 uid，服务端按卡绑定的那一格记"""
+    api = Api(load_config()); need_config(api)
+    r = api.submit_swipe(args.uid)
+    tail = "已登记" if r.get("changed") else "这一项之前就交过了"
+    t = r.get("type_id")
+    extra = f" · 种类 {t}" if isinstance(t, int) else ""
+    print(f"✓ 学号 {r.get('student_id')} · {r.get('target_date')} · "
+          f"科目 {r.get('subject_id')}{extra} · {tail}")
+
+
 def cmd_uids(args):
     api = Api(load_config()); need_config(api)
-    uuids = api.call(f"/api/class/{api.class_id}/uuids").get("uuids", {})
-    for uid, sid in uuids.items():
-        print(f"{uid} → {sid}")
+    resp = api.call(f"/api/class/{api.class_id}/uuids")
+    meta = api.meta()
+    names = meta.get("subjectNames", {})
+    types = meta.get("types", {})
+
+    def hex_of(v):
+        if isinstance(v, list):
+            return ":".join(f"{int(b):02X}" for b in v)
+        return str(v)
+
+    # 三维绑卡：学号 → 科目 → 种类 → UID，一张卡对应一项作业
+    three = resp.get("uuids3") or {}
+    if three:
+        rows = []
+        for sid, by_subject in three.items():
+            if sid == "__legacy":
+                for lsid, uid in by_subject.items():
+                    rows.append(f"{lsid:>4}  {hex_of(uid):<24} （老卡，仅学号）")
+                continue
+            for sj, by_type in by_subject.items():
+                for tp, uid in by_type.items():
+                    it = [int(sj), int(tp)]
+                    rows.append(f"{sid:>4}  {hex_of(uid):<24} {item_label(it, names, types)}")
+        if not rows:
+            print("（还没有绑定任何卡）"); return
+        print(f"已绑定 {len(rows)} 张卡（每张卡对应一项作业）")
+        for r in rows:
+            print(r)
+        return
+
+    uuids = resp.get("uuids", {})
+    if not uuids:
+        print("（还没有绑定任何卡）"); return
+    for sid, uid in uuids.items():
+        print(f"{sid:>4}  {hex_of(uid)}")
 
 
 def cmd_uid(args):
@@ -409,7 +673,13 @@ def cmd_uid(args):
     if args.type is not None:
         body["type_id"] = args.type
     api.call(f"/api/class/{api.class_id}/uuids/add", "POST", body)
-    print(f"✓ 已绑定 {args.uid} → {args.student}")
+    # 一张卡绑死一格「学号 × 科目 × 种类」，刷卡时服务端直接按这一格登记
+    what = "仅学号"
+    if args.subject is not None:
+        meta = api.meta()
+        what = item_label([args.subject, args.type], meta.get("subjectNames", {}),
+                          meta.get("types", {}))
+    print(f"✓ 已绑定 {args.uid} → {args.student} · {what}")
 
 
 def cmd_positions(args):
@@ -691,6 +961,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("logs", cmd_logs, "操作日志"),
         ("groups", cmd_groups, "分组与组均分"),
         ("types", cmd_types, "已配作业种类"),
+        ("items", cmd_items, "全部可选作业项（科目·种类）"),
         ("uids", cmd_uids, "卡号字典"),
         ("positions", cmd_positions, "职位列表"),
         ("pay", cmd_pay, "给所有班干发工资"),
@@ -761,6 +1032,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--new", required=True)
     s.add_argument("--confirm", required=True)
     s.set_defaults(func=cmd_account_pass)
+
+    s = sub.add_parser("arrange", help="布置作业（按项）")
+    s.add_argument("--items", default="", help="项下标或 科目:种类，逗号分隔")
+    s.add_argument("--all", action="store_true", help="布置全部项")
+    s.add_argument("--date", default="")
+    s.set_defaults(func=cmd_arrange)
+
+    s = sub.add_parser("submit", help="登记已交（按项）")
+    s.add_argument("student", type=int)
+    s.add_argument("--item", type=int, help="项下标，见 status / items")
+    s.add_argument("--subject", type=int)
+    s.add_argument("--type", type=int)
+    s.add_argument("--date", default="")
+    s.set_defaults(func=cmd_submit)
+
+    s = sub.add_parser("swipe", help="刷卡登记（卡自带学号·科目·种类）")
+    s.add_argument("uid")
+    s.set_defaults(func=cmd_swipe)
 
     s = sub.add_parser("uid", help="绑定卡号")
     s.add_argument("uid"); s.add_argument("student", type=int)

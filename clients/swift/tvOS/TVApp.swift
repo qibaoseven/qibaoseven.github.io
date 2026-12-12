@@ -12,6 +12,7 @@ struct TVRootView: View {
     @State private var showConfig = false
     @State private var showDevice = false
     @State private var showMore = false
+    @State private var showArrange = false
 
     var body: some View {
         VStack(spacing: 24) {
@@ -24,6 +25,7 @@ struct TVRootView: View {
                 }
                 Spacer()
                 Button("刷新") { Task { await model.refresh() } }
+                Button("布置作业") { showArrange = true }
                 Button("更多功能") { showMore = true }
                 Button("设备管理") { showDevice = true }
                 Button("设置") { showConfig = true }
@@ -45,10 +47,11 @@ struct TVRootView: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("\(st.id)").font(.headline).foregroundStyle(.secondary)
                                 Text(st.name).font(.title3.bold())
-                                if let req = model.required {
-                                    let done = req.required.filter { model.marks[st.id]?[$0] == true }.count
-                                    Text("\(done)/\(req.required.count) 科").font(.caption)
-                                        .foregroundStyle(done == req.required.count ? .green : .secondary)
+                                if !model.todayItems.isEmpty {
+                                    let all = model.todayItems.count
+                                    let done = model.itemDoneCount(st.id)
+                                    Text("\(done)/\(all) 项").font(.caption)
+                                        .foregroundStyle(done == all ? .green : .secondary)
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -77,14 +80,19 @@ struct TVRootView: View {
         .confirmationDialog(target.map { "\($0.id) \($0.name) · 登记" } ?? "",
                             isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }),
                             titleVisibility: .visible) {
-            if let t = target, let req = model.required {
-                ForEach(req.required, id: \.self) { s in
-                    Button(req.name(s)) { target = nil; Task { await model.submit(student: t, subject: s) } }
+            if let t = target {
+                ForEach(Array(model.todayItems.enumerated()), id: \.element.key) { idx, item in
+                    let done = model.itemDone(t.id, idx)
+                    Button("\(model.itemLabel(item))\(done ? "（已交）" : "")") {
+                        target = nil
+                        Task { await model.submit(student: t, item: item) }
+                    }.disabled(done)
                 }
                 Button("取消", role: .cancel) { target = nil }
             }
         }
         .sheet(isPresented: $showMore) { MoreView(model: model).frame(width: 1000, height: 720) }
+        .sheet(isPresented: $showArrange) { ArrangeView(model: model).frame(width: 700, height: 700) }
         .sheet(isPresented: $showDevice) { DeviceView(model: model).frame(width: 900, height: 700) }
         .task { if model.configured && model.required == nil { await model.refresh() } }
     }

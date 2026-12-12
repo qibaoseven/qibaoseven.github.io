@@ -67,6 +67,8 @@ private:
     OpenStuApi* m_api = nullptr;
     QJsonObject m_roster;
     QJsonObject m_data;
+    QJsonObject m_meta;      // 作业配置（科目名/种类），绑卡选项要用
+    void fillUidItems();     // 按 meta 摊平出的项填绑卡下拉
 
     QTabWidget* m_tabs = nullptr;
     // 分数 / 金币
@@ -100,6 +102,7 @@ private:
     // 硬件登记
     QComboBox* m_uidStudent = nullptr;
     QLineEdit* m_uidHex = nullptr;
+    QComboBox* m_uidItem = nullptr;      // 绑到「科目 · 种类」这一项，一张卡一项作业
     // 账号
     QLineEdit* m_accUser = nullptr;
     QLineEdit* m_accName = nullptr;

@@ -7,6 +7,7 @@ struct MacRootView: View {
     @State private var showSettings = false
     @State private var showDevice = false
     @State private var showMore = false
+    @State private var showArrange = false
 
     var body: some View {
         Group {
@@ -25,6 +26,7 @@ struct MacRootView: View {
             ToolbarItemGroup {
                 Button { Task { await model.refresh() } } label: { Label("刷新", systemImage: "arrow.clockwise") }
                     .keyboardShortcut("r")
+                Button { showArrange = true } label: { Label("布置作业", systemImage: "calendar.badge.plus") }
                 Button { showMore = true } label: { Label("更多功能", systemImage: "square.grid.2x2") }
                 Button { showDevice = true } label: { Label("设备管理", systemImage: "cable.connector") }
                 Button { showSettings = true } label: { Label("设置", systemImage: "gearshape") }
@@ -33,15 +35,16 @@ struct MacRootView: View {
         .sheet(isPresented: $showSettings) { SettingsPane(model: model, embedded: true).frame(width: 460, height: 420) }
         .sheet(isPresented: $showDevice) { DeviceView(model: model).frame(minWidth: 560, minHeight: 620) }
         .sheet(isPresented: $showMore) { MoreView(model: model).frame(minWidth: 720, minHeight: 720) }
+        .sheet(isPresented: $showArrange) { ArrangeView(model: model).frame(minWidth: 480, minHeight: 560) }
         .confirmationDialog(target.map { "\($0.id) \($0.name) · 登记" } ?? "",
                             isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }),
                             titleVisibility: .visible) {
-            if let t = target, let req = model.required {
-                ForEach(req.required, id: \.self) { s in
-                    let done = model.marks[t.id]?[s] == true
-                    Button("\(req.name(s))\(done ? "（已交）" : "")") {
+            if let t = target {
+                ForEach(Array(model.todayItems.enumerated()), id: \.element.key) { idx, item in
+                    let done = model.itemDone(t.id, idx)
+                    Button("\(model.itemLabel(item))\(done ? "（已交）" : "")") {
                         target = nil
-                        Task { await model.submit(student: t, subject: s) }
+                        Task { await model.submit(student: t, item: item) }
                     }.disabled(done)
                 }
                 Button("取消", role: .cancel) { target = nil }
@@ -64,7 +67,7 @@ struct MacRootView: View {
                     ProgressView(value: req.total > 0 ? Double(req.submitted) / Double(req.total) : 0)
                     Text("已交 \(req.submitted)/\(req.total)").font(.caption)
                     Divider()
-                    ForEach(req.required, id: \.self) { s in Text("· \(req.name(s))").font(.callout) }
+                    ForEach(req.displayItems) { item in Text("· \(req.label(item))").font(.callout) }
                 }
             }
             if let m = model.message { Text(m).font(.caption).foregroundStyle(.blue) }
@@ -84,10 +87,11 @@ struct MacRootView: View {
                     Text("\(st.id)").monospacedDigit().frame(width: 44, alignment: .leading)
                     Text(st.name)
                     Spacer()
-                    if let req = model.required {
-                        let done = req.required.filter { model.marks[st.id]?[$0] == true }.count
-                        Text("\(done)/\(req.required.count)")
-                            .font(.caption).foregroundStyle(done == req.required.count ? .green : .secondary)
+                    if !model.todayItems.isEmpty {
+                        let all = model.todayItems.count
+                        let done = model.itemDoneCount(st.id)
+                        Text("\(done)/\(all)")
+                            .font(.caption).foregroundStyle(done == all ? .green : .secondary)
                     }
                 }
                 .contentShape(Rectangle())

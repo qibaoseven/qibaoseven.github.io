@@ -22,6 +22,9 @@ public:
 
         auto* refresh = KStandardAction::redisplay(view, &OpenStuWindow::refresh, actionCollection());
         refresh->setText(i18n("刷新"));
+        auto* arrange = new QAction(QIcon::fromTheme("view-calendar-tasks"), i18n("布置作业"), this);
+        actionCollection()->addAction(QStringLiteral("arrange_homework"), arrange);
+        connect(arrange, &QAction::triggered, view, &OpenStuWindow::onArrange);
         KStandardAction::quit(qApp, &QApplication::quit, actionCollection());
         setupGUI(Default, "openstu-kde.rc");
     }

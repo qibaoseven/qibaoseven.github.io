@@ -21,6 +21,10 @@
 #include <QTime>
 #include <QColor>
 #include <algorithm>
+#include <QDialog>
+#include <QListWidget>
+#include <QDialogButtonBox>
+#include <QCheckBox>
 
 OpenStuWindow::OpenStuWindow(QWidget* parent) : QWidget(parent) {
     buildUi();
@@ -34,6 +38,8 @@ OpenStuWindow::OpenStuWindow(QWidget* parent) : QWidget(parent) {
     });
     connect(m_api, &OpenStuApi::submitDone, this, &OpenStuWindow::onSubmitDone);
     connect(m_api, &OpenStuApi::failed,     this, &OpenStuWindow::onFailed);
+    connect(m_api, &OpenStuApi::itemMarksReady, this, &OpenStuWindow::onItemMarksReady);
+    connect(m_api, &OpenStuApi::arrangeDone, this, &OpenStuWindow::onArrangeDone);
     loadSettings();
 }
 
@@ -64,6 +70,8 @@ void OpenStuWindow::buildUi() {
     m_connect = new QPushButton("连接并刷新");
     m_more = new QPushButton("更多功能");
     row->addWidget(m_more);
+    m_arrange = new QPushButton("布置作业");
+    row->addWidget(m_arrange);
     m_refresh = new QPushButton("刷新");
     row->addWidget(new QLabel("日期"));
     row->addWidget(m_date);
@@ -102,6 +110,7 @@ void OpenStuWindow::buildUi() {
     connect(m_connect, &QPushButton::clicked, this, &OpenStuWindow::onConnect);
     connect(m_refresh, &QPushButton::clicked, this, &OpenStuWindow::refresh);
     connect(m_more, &QPushButton::clicked, this, &OpenStuWindow::onMore);
+    connect(m_arrange, &QPushButton::clicked, this, &OpenStuWindow::onArrange);
     connect(m_table,   &QTableWidget::cellClicked, this, &OpenStuWindow::onCellClicked);
 }
 
@@ -143,6 +152,7 @@ void OpenStuWindow::refresh() {
     m_api->fetchRequired(m_date->currentText());
     m_api->fetchRoster();
     m_api->fetchAllHomework();
+    m_api->fetchItemMarks(m_date->currentText());
 }
 
 QStringList OpenStuWindow::subjectNames() const {
@@ -159,6 +169,31 @@ QVector<int> OpenStuWindow::requiredSubjects() const {
     return r;
 }
 
+QVector<HwItem> OpenStuWindow::requiredItems() const {
+    return requiredItemsOf(m_required);
+}
+
+QString OpenStuWindow::itemLabel(const HwItem& item) const {
+    return item.label(m_required.value("subjectNames").toObject(),
+                      m_required.value("types").toObject());
+}
+
+bool OpenStuWindow::itemDone(int sid, int index) const {
+    const QJsonArray row = m_itemMarks.value("marks").toObject()
+                               .value(QString::number(sid)).toArray();
+    return index >= 0 && index < row.size() && row.at(index).toBool();
+}
+
+/// 当天真实数据行；取不到返回空数组，布置时退化成全 0，至少不污染别人
+QJsonArray OpenStuWindow::dayRowsFor(const QString& date) const {
+    const QString from = m_homework.value("dateFrom").toString();
+    if (from.isEmpty() || date.isEmpty()) return QJsonArray();
+    const int idx = QDate::fromString(from, "yyyy-MM-dd").daysTo(QDate::fromString(date, "yyyy-MM-dd"));
+    const QJsonArray data = m_homework.value("data").toArray();
+    if (idx < 0 || idx >= data.size()) return QJsonArray();
+    return data.at(idx).toArray();
+}
+
 void OpenStuWindow::onClassesReady(const QJsonArray& classes) {
     log(QString("服务器可达，共 %1 个班级").arg(classes.size()));
 }
@@ -169,9 +204,9 @@ void OpenStuWindow::onRequiredReady(const QJsonObject& required) {
     const int total = required.value("total").toInt();
     m_progress->setMaximum(total > 0 ? total : 1);
     m_progress->setValue(submitted);
-    m_status->setText(QString("%1 · 应交 %2 科 · 已交 %3/%4")
+    m_status->setText(QString("%1 · 应交 %2 项 · 已交 %3/%4")
                           .arg(required.value("date").toString())
-                          .arg(requiredSubjects().size())
+                          .arg(requiredItems().size())
                           .arg(submitted).arg(total));
     fillTable();
 }
@@ -182,7 +217,8 @@ void OpenStuWindow::onRosterReady(const QJsonObject& roster) {
 }
 
 void OpenStuWindow::fillTable() {
-    const QVector<int> subs = requiredSubjects();
+    // 一列 = 一项作业（科目·种类），不是科目
+    const QVector<HwItem> items = requiredItems();
     const QJsonObject names = m_roster.value("students").toObject();
     if (names.isEmpty()) return;
 
@@ -191,19 +227,11 @@ void OpenStuWindow::fillTable() {
     for (auto it = names.begin(); it != names.end(); ++it) ids.push_back(it.key().toInt());
     std::sort(ids.begin(), ids.end());
 
-    // 今日在 [dateFrom..] 的偏移，用于查已交状态
-    const QJsonObject hw = m_homework;
-    const QString from = hw.value("dateFrom").toString();
-    const QString date = m_required.value("date").toString();
-    const int dayIdx = (!from.isEmpty() && !date.isEmpty()) ? QDate::fromString(from, "yyyy-MM-dd").daysTo(QDate::fromString(date, "yyyy-MM-dd")) : -1;
-    const QJsonArray data = hw.value("data").toArray();
-    const QJsonObject subjNames = m_required.value("subjectNames").toObject();
-
     m_table->clear();
     m_table->setRowCount(ids.size());
-    m_table->setColumnCount(2 + subs.size());
+    m_table->setColumnCount(2 + items.size());
     QStringList hdr{"学号", "姓名"};
-    for (int s : subs) hdr << subjNames.value(QString::number(s)).toString(QString("科目%1").arg(s));
+    for (const auto& it : items) hdr << itemLabel(it);
     m_table->setHorizontalHeaderLabels(hdr);
 
     for (int r = 0; r < ids.size(); ++r) {
@@ -211,20 +239,12 @@ void OpenStuWindow::fillTable() {
         m_table->setItem(r, 0, new QTableWidgetItem(QString::number(sid)));
         m_table->setItem(r, 1, new QTableWidgetItem(names.value(QString::number(sid)).toString()));
 
-        for (int c = 0; c < subs.size(); ++c) {
-            bool done = false;
-            if (dayIdx >= 0 && dayIdx < data.size()) {
-                const QJsonArray day = data.at(dayIdx).toArray();
-                if (sid < day.size()) {
-                    const QJsonArray rowData = day.at(sid).toArray();
-                    const int s = subs[c];
-                    if (s < rowData.size()) done = rowData.at(s).toInt() != 0;
-                }
-            }
+        for (int c = 0; c < items.size(); ++c) {
+            const bool done = itemDone(sid, c);
             auto* item = new QTableWidgetItem(done ? "✓ 已交" : "· 未交");
             item->setTextAlignment(Qt::AlignCenter);
             item->setForeground(done ? QColor("#1a7f37") : QColor("#9a9a9a"));
-            item->setData(Qt::UserRole, subs[c]);
+            item->setData(Qt::UserRole, c);          // 存项下标，不是科目号
             m_table->setItem(r, 2 + c, item);
         }
     }
@@ -235,7 +255,9 @@ void OpenStuWindow::onCellClicked(int row, int column) {
     if (column < 2) return;                       // 学号/姓名列不响应
     auto* item = m_table->item(row, column);
     if (!item) return;
-    const int subjectId = item->data(Qt::UserRole).toInt();
+    const int itemIndex = item->data(Qt::UserRole).toInt();
+    const QVector<HwItem> items = requiredItems();
+    if (itemIndex < 0 || itemIndex >= items.size()) return;
     const int studentId = m_table->item(row, 0)->text().toInt();
 
     auto* yes = new QMessageBox(QMessageBox::Question, "确认登记",
@@ -246,7 +268,7 @@ void OpenStuWindow::onCellClicked(int row, int column) {
         QMessageBox::Yes | QMessageBox::No, this);
     if (yes->exec() != QMessageBox::Yes) return;
 
-    m_api->submit(studentId, subjectId, -1, m_required.value("date").toString());
+    m_api->submitItem(studentId, items[itemIndex], m_required.value("date").toString());
 }
 
 void OpenStuWindow::onSubmitDone(const QJsonObject& result) {
@@ -260,6 +282,77 @@ void OpenStuWindow::onSubmitDone(const QJsonObject& result) {
 void OpenStuWindow::onFailed(const QString& msg) {
     log("请求失败: " + msg);
     m_status->setText("错误: " + msg);
+}
+
+void OpenStuWindow::onItemMarksReady(const QJsonObject& marks) {
+    m_itemMarks = marks;
+    fillTable();
+}
+
+void OpenStuWindow::onArrangeDone(bool ok, const QString& message) {
+    log(message);
+    if (ok) refresh();
+}
+
+/// 布置作业：把所有「科目 · 种类」摊平成一项一项勾选，
+/// 选中的项写成当天应交清单，并把这些项的提交位清 0。
+void OpenStuWindow::onArrange() {
+    if (!m_api->hasConfig()) { log("还没配好，先填班级 ID 和密码"); return; }
+
+    const QJsonObject names = m_required.value("subjectNames").toObject();
+    const QJsonObject types = m_required.value("types").toObject();
+    const QVector<HwItem> all = flattenHwItems(names, types);
+    if (all.isEmpty()) { log("还没拿到作业配置，先连接刷新一次"); return; }
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("布置作业");
+    dlg.resize(420, 520);
+    auto* lay = new QVBoxLayout(&dlg);
+
+    auto* dateRow = new QHBoxLayout;
+    auto* dateEdit = new QComboBox;
+    dateEdit->setEditable(true);
+    for (int i = 0; i >= -6; --i)
+        dateEdit->addItem(QDate::currentDate().addDays(i).toString("yyyy-MM-dd"));
+    const QString cur = m_required.value("date").toString();
+    if (!cur.isEmpty()) dateEdit->setCurrentText(cur);
+    dateRow->addWidget(new QLabel("日期"));
+    dateRow->addWidget(dateEdit, 1);
+    lay->addLayout(dateRow);
+
+    lay->addWidget(new QLabel(QString("勾选今天要交的作业项（共 %1 项可选）").arg(all.size())));
+    auto* list = new QListWidget;
+    for (const auto& it : all) {
+        auto* entry = new QListWidgetItem(it.label(names, types));
+        entry->setFlags(entry->flags() | Qt::ItemIsUserCheckable);
+        entry->setCheckState(Qt::Unchecked);
+        entry->setData(Qt::UserRole, it.key());
+        list->addItem(entry);
+    }
+    lay->addWidget(list, 1);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("布置");
+    lay->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    QVector<HwItem> picked;
+    for (int i = 0; i < list->count(); ++i) {
+        auto* entry = list->item(i);
+        if (entry->checkState() != Qt::Checked) continue;
+        bool ok = false;
+        const HwItem it = HwItem::fromKey(entry->data(Qt::UserRole).toString(), &ok);
+        if (ok) picked.push_back(it);
+    }
+    if (picked.isEmpty()) { log("请至少选择一项作业"); return; }
+
+    const QString date = dateEdit->currentText();
+    const int stuCount = m_required.value("studentCount").toInt(1);
+    const int subjCount = names.size();
+    m_api->arrange(date, picked, stuCount, subjCount, dayRowsFor(date));
 }
 
 void OpenStuWindow::onMore() {

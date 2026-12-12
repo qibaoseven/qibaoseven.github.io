@@ -93,19 +93,21 @@ struct DeviceView: View {
                         Text("\(st.id) \(st.name)").tag(i)
                     }
                 }
-                if let req = model.required {
-                    Picker("学科（可选）", selection: $subjectIndex) {
-                        Text("不设置").tag(0)
-                        ForEach(req.required, id: \.self) { s in
-                            Text(req.name(s)).tag(req.required.firstIndex(of: s)! + 1)
+                // 绑的是「科目 · 种类」这一项，一张卡对应一项作业
+                if !model.allItems.isEmpty {
+                    Picker("作业项（可选）", selection: $subjectIndex) {
+                        Text("只绑学号").tag(0)
+                        ForEach(Array(model.allItems.enumerated()), id: \.element.key) { i, item in
+                            Text(model.itemLabel(item)).tag(i + 1)
                         }
                     }
                 }
                 Button("提交绑定") {
                     guard studentIndex < roster.count else { return }
                     let sid = roster[studentIndex].id
-                    let sub: Int? = subjectIndex == 0 ? nil : model.required?.required[subjectIndex - 1]
-                    Task { await model.addUid(uid: uid.trimmingCharacters(in: .whitespaces), studentId: sid, subjectId: sub) }
+                    let all = model.allItems
+                    let item: HwItem? = (subjectIndex > 0 && subjectIndex <= all.count) ? all[subjectIndex - 1] : nil
+                    Task { await model.addUid(uid: uid.trimmingCharacters(in: .whitespaces), studentId: sid, item: item) }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(uid.trimmingCharacters(in: .whitespaces).isEmpty)
