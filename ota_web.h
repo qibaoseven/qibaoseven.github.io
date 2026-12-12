@@ -191,9 +191,16 @@ static void webBegin() {
 static inline void webLoop() { if (webSrvUp) webSrv.handleClient(); }
 
 // ---- OTA 模式 ----
+// 已知风险（pcb-hw 标注）：iOS/iPadOS Safari 上传常走 chunked 传输，不带
+// Content-Length，此时 otaTotal=0。本源码不依赖 Content-Length 判定成败——总量只用于
+// 屏幕进度百分比；otaTotal=0 时 otaLcdProgress() 退化为只显示已收字节，写盘仍由
+// Update.begin 的空间校验 + Update.write 逐包收满、UPLOAD_FILE_END 收束。
+// 另注：实机日志里出现过 "[ota] start a.bin total=0" 和 "no content-length, abort"
+// 两句，但本源码里没有 abort 那句，说明当时烧进板子的固件与本源码不是同一版，
+// 排查 OTA 问题时不要按「源码即实物」推理（详见 PCB_V11_DIFF.md 已知风险）。
 static bool     otaWriting = false;
 static uint32_t otaGot     = 0;        // 已收字节
-static uint32_t otaTotal   = 0;        // 总字节（取 Content-Length，含 multipart 边界开销，误差 <1%）
+static uint32_t otaTotal   = 0;        // 总字节（仅用于进度显示；chunked 上传时为 0）
 static uint32_t otaShownK  = 0xFFFFFFFF; // 上一次刷到屏幕的 K 数，避免每包都重画
 
 // 屏幕第二行：已收/总量 + 百分比，例如 481K/481K 100%；总量未知时只显示已收

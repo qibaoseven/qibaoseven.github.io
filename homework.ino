@@ -1,7 +1,18 @@
 // ========================================
-// OpenStu v0.46.1 · 硬件端主固件
-// ESP8266 + RC522（或 PN532）+ LCD1602（并口 4 位，不用 I2C 背板）
+// OpenStu v0.46.1 · 硬件端主固件（pcb-hw 分支 · OpenStu v11 实物 PCB）
+// 主控 = 裸 ESP-12F（非 NodeMCU 开发板）；读卡 = PN5321A3HN（I2C）；
+// 屏 = SSD1306 128x64 OLED（I2C，GPIO4/GPIO5）。
 // ========================================
+// 板型开关：
+//   · 定义 OPENSTU_PCB_V11 → OpenStu v11 实物 PCB：PN532(I2C)、GPIO13 电源自锁、
+//     裸模组 A0 满量程 1.0V、无 MCU 可控指示灯；
+//   · 不定义            → 面包板 NodeMCU 开发板：RC522(SPI)、板载 LED 爆闪。
+// pcb-hw 分支按 PCB v11 构建；#else 分支只是保留面包板口径备查，不在本分支编译目标内。
+#define OPENSTU_PCB_V11
+
+// 读卡芯片：PCB v11 用 PN532（I2C）。面包板口径为 CARD_READER_RC522(SPI)。
+#define CARD_READER_PN532
+
 // 交互：只有刷卡。
 //
 // 待机：第一行 HH:MM:SS（NTP 授时），第二行 已完成/总数 + 百分比
@@ -17,7 +28,6 @@
 // 配网：网页保存即自动重启，不需要刷卡确认。
 // 网页（正常模式）：/log 看日志、/reboot-ota 进 OTA；OTA 模式下 /update 上传固件。
 // ========================================
-#define CARD_READER_RC522
 
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
@@ -93,16 +103,55 @@ static int totalItems = 0;
 #define FONT_BYTES           261696UL
 #define FONT_TIMEOUT_MS      15000UL
 
+// ---------- 电源自锁（PCB v11） ----------
+// 上电链条：USB-C → TP4056(U3) → BAT → F1(PTC) → BATP → Q1(AO3401 P-MOS) → VSYS
+//           → SY8089(U4) → 3V3。
+// SW1(WAKE 键) 按下把 GATE 拉低使 Q1 导通上电；R15(100k) 把 GATE 上拉到 BATP，
+// 松开即回到关断。保持供电由 MCU 完成：GPIO13 → R16(10k) → Q2(S8050 NPN) 基极，
+// Q2 集电极=GATE、发射极=GND；GPIO13 置高 → Q2 导通 → GATE 持续拉低 → Q1 保持导通。
+// 关机 = 把 GPIO13 拉低，Q2 截止 → GATE 被 R15 拉高 → Q1 截止 → 断电。
+// 时序窗口很窄：上电后必须第一时间把 GPIO13 拉高，否则自锁维持不住、会立刻掉电。
+#if defined(OPENSTU_PCB_V11)
+#define POWER_HOLD_PIN       13
+#endif
+
 // ---------- 读卡模式（上电 3 秒窗口） ----------
-// D3 / GPIO0 在启动后 3 秒内被拉低 → 不进班级交作业系统，改成"读卡登记模式"：
-// 只读卡、只吐串口、只显示最近一张卡的 UID，供网页「硬件登记」把 UID 绑到学号。
-// 注意：GPIO0 在复位瞬间被采样，上电前就短接会让板子进 UART 下载模式；
-//       所以触发要在板子跑起来之后（3 秒窗口内）再拉低。
-// 换 OLED 后 D3 空出来了，读卡登记模式的上电窗口恢复
+// pcb-hw: 已定案——GPIO0 独立轻触键（从 J2 五针排针移出，单独做一个按键）。
+// 按键另一端接 GND，低有效；GPIO0 必须配 10k 外部上拉到 3V3（这块板 GPIO0 原本只到
+// J2、板上无上拉，悬空会导致上电时随机进下载模式或启动失败）；建议再并 100nF 电容
+// 硬件去抖（软件已有 20ms 去抖，叠加更稳）。
+// 注意：GPIO0 按住 + 复位 = ESP8266 下载模式；正常开机时 GPIO0 必须为高，所以按键
+// 不能做成常闭触点或带锁开关。刷机姿势：按住该键同时复位进下载模式，RXD/TXD 仍走
+// J2 外接 USB-TTL（板上没有 USB-UART 桥，USB-C 只充电）。
+// 3 秒窗口内 GPIO0 被拉低 → 不进班级交作业系统，改成"读卡登记模式"：只读卡、只吐
+// 串口、只显示最近一张卡的 UID，供网页「硬件登记」把 UID 绑到学号。GPIO0 在复位瞬间
+// 被采样，上电前就短接会进下载模式，所以触发要在板子跑起来之后再拉低。
 #define CARD_MODE_PIN        0
 #define CARD_MODE_WINDOW_MS  3000UL
+
+#if defined(OPENSTU_PCB_V11)
+// PCB v11：D2 蓝(电源常亮) / D3 绿(TP4056 STDBY) / D4 红(TP4056 CHRG) 全部不受
+// MCU 控制；GPIO2 仅 10k 上拉、没有接灯。读卡登记模式的提示改由屏幕给出。
+#else
 #define CARD_MODE_LED_PIN    2            // 板载 LED = D4/GPIO2，低电平点亮
 #define CARD_MODE_BLINK_MS   60UL         // 窗口内爆闪间隔
+#endif
+
+// ---------- 电量换算（板型区分满量程） ----------
+#if defined(OPENSTU_PCB_V11)
+// PCB v11：裸 ESP-12F 的 TOUT/A0 满量程 1.0V；VSYS → R9(320k) → ADC → R10(100k) → GND，
+// 分压比 100/(320+100) ≈ 0.2381，4.2V 正好分到 1.0V。
+//   Vbat = raw/1023 * 1.0 / 0.2381 = raw * 4.2 / 1023
+#define ADC_REF_V       1.0f
+#define ADC_DIVIDER     (100.0f / 420.0f)
+#else
+// 面包板 NodeMCU 开发板：板载 220k/100k 分压，A0 满量程 3.3V（VREF=3.3）。
+// 旧固件按 raw*4.2/1023 直算会高估电压，这里按板型把参考电压与分压比分开。
+#define ADC_REF_V       3.3f
+#define ADC_DIVIDER     (100.0f / 320.0f)
+#endif
+#define BATTERY_FULL_V   4.2f              // 满电（锂电 4.2V）
+#define BATTERY_EMPTY_V  3.2f              // 电量百分比下限对应的电压
 
 static uint8_t  requiredList[CARD_SUBJECT_MAX];
 static char     subjectName[CARD_SUBJECT_MAX][20];
@@ -424,28 +473,40 @@ static bool connectWifi() {
 // ========================================
 // 读卡模式
 // ========================================
-// 启动后 3 秒内轮询 D3/GPIO0，低电平即进入读卡模式
-// 板载 LED 在窗口内爆闪（亮-灭-亮-灭），窗口结束熄灭，提示"现在可以按了"
+// 启动后 3 秒内轮询 GPIO0，低电平即进入读卡模式。
+// pcb-hw: 按键方案已定案——GPIO0 独立轻触键（从 J2 五针排针移出、单独做按键），
+// 按下接 GND、低有效，与原面包板逻辑一致；本函数只把提示载体从 LED 换成屏幕。
 static bool cardModeRequested() {
-  if (CARD_MODE_PIN == 255) return false;   // 窗口已关闭（D3 让给了 LCD RS）
+  if (CARD_MODE_PIN == 255) return false;   // 窗口已关闭（引脚未接）
   pinMode(CARD_MODE_PIN, INPUT_PULLUP);
+#if defined(OPENSTU_PCB_V11)
+  // PCB v11 无 MCU 可控指示灯：窗口提示直接画到屏幕上（此刻屏幕空闲）。
+  lcdset("OpenStu boot", "press key for card");
+#else
   pinMode(CARD_MODE_LED_PIN, OUTPUT);
+#endif
   uint32_t start     = millis();
   uint32_t lastBlink = start;
   bool     ledOn     = false;
   while (millis() - start < CARD_MODE_WINDOW_MS) {
+#if !defined(OPENSTU_PCB_V11)
     if (millis() - lastBlink >= CARD_MODE_BLINK_MS) {
       lastBlink = millis();
       ledOn = !ledOn;
       digitalWrite(CARD_MODE_LED_PIN, ledOn ? LOW : HIGH);
     }
+#endif
     if (digitalRead(CARD_MODE_PIN) == LOW) {
+#if !defined(OPENSTU_PCB_V11)
       digitalWrite(CARD_MODE_LED_PIN, HIGH);   // 按下即熄灭，别晃眼
+#endif
       return true;
     }
     delay(5);
   }
+#if !defined(OPENSTU_PCB_V11)
   digitalWrite(CARD_MODE_LED_PIN, HIGH);       // 窗口关闭，灯灭
+#endif
   return false;
 }
 
@@ -515,6 +576,8 @@ static void runCardMode() {
 // ========================================
 // 手动补登记：刷卡 -> 选学号 -> 选科目 -> 提交
 // 全程用同一个按钮，长按 2 秒随时退出
+// pcb-hw: 已定案——这里的「按钮」就是 GPIO0 独立轻触键（从 J2 排针移出），
+// 流程与按键判定原样保留，未改串口命令；硬件要求见 button.h 顶部注释。
 // ========================================
 static int pickValue(const char* title, int min, int max, const char* (*label)(int)) {
   int v = min;
@@ -553,13 +616,18 @@ static int manualPost(const uint8_t* uid, uint8_t len, int sid, int subjIdx) {
   char hex[3 * CARD_UID_MAX + 1];
   uidToHex(uid, len, hex);
 
+  // target_date 语义：这条手动补登记归属哪一天的作业，取当天日期（YYYY-MM-DD），
+  // 不能再传空串——空串会让服务端按「无日期」处理，可能对不上当天的应交清单。
+  char date[11];
+  todayString(date, sizeof(date));
+
   char url[192];
   snprintf(url, sizeof(url), "https://%s/api/class/%s/uuids/add", serverHost, classId);
 
   char body[256];
   snprintf(body, sizeof(body),
            "{\"student_id\":%d,\"uid\":\"%s\",\"subject_id\":%d,\"target_date\":\"%s\"}",
-           sid, hex, requiredList[subjIdx], "");
+           sid, hex, requiredList[subjIdx], date);
 
   WiFiClientSecure client;
   client.setInsecure();
@@ -728,9 +796,12 @@ static void menuAction(int8_t id, int8_t page) {
     case ACT_SHUTDOWN:
       menuStatus("Power off...", 1200);
       delay(1200);
-#ifdef POWER_HOLD_PIN
-      pinMode(POWER_HOLD_PIN, OUTPUT);
+#if defined(OPENSTU_PCB_V11)
+      // 拉低电源自锁脚：Q2 截止 → GATE 被 R15(100k) 上拉到 BATP → Q1 截止 → 断电。
+      // 先写输出寄存器再切方向，避免 pinMode 瞬间短暂输出低电平之外的抖动；
+      // 拉低后不要再做任何耗时动作（日志 / 网络 / 延时都不要）。
       digitalWrite(POWER_HOLD_PIN, LOW);
+      pinMode(POWER_HOLD_PIN, OUTPUT);
       while (true) delay(1000);
 #else
       menuStatus("No power ctrl", 2000);
@@ -752,8 +823,8 @@ static void menuAction(int8_t id, int8_t page) {
 
     case ACT_BATTERY: {
       int raw = analogRead(A0);
-      float v = raw * 4.2f / 1023.0f;
-      int pct = (int)((v - 3.2f) * 100.0f / 1.0f);
+      float v = raw * ADC_REF_V / 1023.0f / ADC_DIVIDER;
+      int pct = (int)((v - BATTERY_EMPTY_V) * 100.0f / (BATTERY_FULL_V - BATTERY_EMPTY_V));
       if (pct < 0) pct = 0;
       if (pct > 100) pct = 100;
       char b[SCREEN_COLS + 1];
@@ -788,13 +859,21 @@ static void menuAction(int8_t id, int8_t page) {
 }
 
 void setup() {
+#if defined(OPENSTU_PCB_V11)
+  // 电源自锁必须第一时间维持：先写输出寄存器为高，再切 OUTPUT，避免 pinMode 之后
+  // 短暂输出低把自锁打断。时序窗口很窄——若晚于屏幕/串口初始化才拉高，Q1 可能已经
+  // 截止，整机直接掉电。GPIO13 -> R16(10k) -> Q2(S8050) 基极，Q2 导通把 GATE 拉低。
+  digitalWrite(POWER_HOLD_PIN, HIGH);
+  pinMode(POWER_HOLD_PIN, OUTPUT);
+#endif
+
   Serial.begin(115200);        // 先开串口，屏幕初始化的日志才看得见
   screeninit();
   delay(200);
   Serial.println();
   Serial.println("=== OpenStu card reader ===");
 
-  // 先给 3 秒窗口：D3(GPIO0) 被拉低 → 读卡登记模式；否则继续走原系统
+  // 先给 3 秒窗口：GPIO0 独立键被拉低 → 读卡登记模式；否则继续走原系统
   lcdset("OpenStu boot", "");
 
   // 菜单里选过「下次启动进读卡模式」：一次性，进了就清

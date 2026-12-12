@@ -8,8 +8,8 @@
 // OpenStu 读卡驱动 · 统一入口
 // ========================================
 // 两套驱动共用同一组函数，换芯片只改一个宏：
-//   · PN532（有预算）：I2C，SDA=GPIO4、SCL=GPIO5，与 LCD1602 共用总线
-//   · RC522（贪便宜）：SPI，SS=GPIO15、RST=GPIO16
+//   · PN532（PCB v11）：I2C，SDA=GPIO4、SCL=GPIO5，与 SSD1306 OLED 共用总线，IRQ=GPIO14
+//   · RC522（面包板）：SPI，SS=GPIO15、RST=GPIO16
 //
 // 用法：在 .ino 最顶部（#include 之前）写下一行，或者什么都不写用默认的 RC522
 //     #define CARD_READER_PN532     // 要用 PN532 才需要显式打开

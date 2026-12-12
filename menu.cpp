@@ -2,6 +2,9 @@
 #include "button.h"
 #include "screen.h"
 
+// pcb-hw: 已定案——菜单导航仍由 GPIO0 独立轻触键操作（从 J2 排针移出的那个键），
+// 单击下移 / 双击进入 / 长按返回的交互与面包板一致，本文件原样保留，未改成串口命令。
+
 // ---------------- 页面树 ----------------
 static const MenuItem rootItems[] = {
     { "Boot to OTA",  ACT_BOOT_OTA     },

@@ -1,5 +1,9 @@
 #include "button.h"
 
+// pcb-hw: 已定案——GPIO0 独立轻触键（从 J2 排针移出），按下接 GND、低有效，
+// 与原面包板逻辑一致。本文件的单击/双击/长按状态机原样保留，未删未改；
+// 硬件要求见 button.h 顶部注释（10k 上拉、可选 100nF 去抖、按住+复位进下载模式）。
+
 static bool     stableDown   = false;   // 去抖后的电平
 static bool     lastRaw      = false;
 static uint32_t lastChangeMs = 0;
