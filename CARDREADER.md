@@ -1,24 +1,28 @@
-# OpenStu 硬件端（arduino-hardware-code 分支）
+# OpenStu 硬件端（pcb-hw 分支 · OpenStu v11 实物 PCB）
 
-ESP8266 + 读卡芯片 + LCD1602。本版把三个物理按键全部删掉，只保留「刷卡」一种交互。
+ESP8266（裸 ESP-12F）+ PN532（I2C）+ SSD1306 128x64 OLED。本版保留「刷卡」为主交互，
+另保留一个 GPIO0 独立轻触键做菜单/登记触发。
+
+> PCB v11 与面包板的逐条差异、硬件依据、已知风险见同目录 **`PCB_V11_DIFF.md`**。
+> 下文接线表里标注「面包板 / LCD1602」的段落是 NodeMCU 开发板遗留口径，仅供对照。
 
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
 | `homework.ino` | 主固件：自检 → 配网 → 连 WiFi → 轮询读卡 |
-| `input.h` | WiFi 配网（无按键版，凭据存 LittleFS） |
-| `screen.h` / `screen.cpp` | LCD1602，`screeninit()` 必须在 `setup()` 最开头调用 |
+| `input.h` | WiFi 配网（凭据存 LittleFS） |
+| `screen.h` / `screen.cpp` | SSD1306 OLED（I2C），`screeninit()` 必须在 `setup()` 最开头调用 |
 | `cardreader.h` | 读卡统一入口：选驱动、UID 转十六进制/JSON、同卡去重 |
-| `cardreader_rc522.h` | RC522（SPI）驱动，**当前硬件** |
-| `cardreader_pn532.h` | PN532（I2C）驱动，有预算时换回 |
+| `cardreader_pn532.h` | PN532（I2C）驱动，**PCB v11 当前硬件** |
+| `cardreader_rc522.h` | RC522（SPI）驱动，面包板备用路径 |
 
 ## 换芯片
 
 `homework.ino` 顶部一行：
 
 ```cpp
-#define CARD_READER_RC522    // 删掉这行 = PN532（不定义时默认就是 RC522）
+#define CARD_READER_PN532    // PCB v11：PN532(I2C)；面包板备用口径为 CARD_READER_RC522(SPI)
 ```
 
 ## 接线
@@ -36,7 +40,7 @@ ESP8266 + 读卡芯片 + LCD1602。本版把三个物理按键全部删掉，只
 | RST | **3.3V**（不用 GPIO，D0 让给 LCD；库内走软复位） |
 | IRQ | 不接 |
 
-**LCD1602（并口 4 位，不用 I2C 背板）**
+**LCD1602（并口 4 位，不用 I2C 背板）—— 面包板遗留口径，PCB v11 为 SSD1306 OLED，无此并口接线**
 
 | LCD 脚 | 接到 |
 |---|---|
@@ -191,7 +195,8 @@ OTA 模式（重启后自动进入，最多开 10 分钟）：
 ```bash
 arduino-cli core install esp8266:esp8266 \
   --additional-urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
-arduino-cli lib install "MFRC522" "Adafruit PN532" "LiquidCrystal"
+arduino-cli lib install "Adafruit PN532" "Adafruit BusIO" "MFRC522"
+# LiquidCrystal@1.0.7 是并口 LCD 时代遗留，现屏为 SSD1306 OLED，已不再安装
 arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 homework   # 目录名需为 homework
 ```
 
@@ -211,7 +216,7 @@ arduino-cli compile --fqbn esp8266:esp8266:generic:eesz=1M64 homework
 | IRAM | 28755 / 65536（93%，含 32KB cache 预留，属正常） |
 | Flash 代码 | 430,952 字节；1M64 布局的实际上限是 958,448（约 936KB），占 45%，bin 470,544 字节 |
 
-注意两点：`homework.ino` 里的本地取时函数必须叫 `readLocalTime`（原名 `getLocalTime` 会和 ESP8266 core 的 `getLocalTime(tm*, ms)` 二义性冲突）；`LiquidCrystal I2C` 库标注只支持 AVR，编译有 architecture 提示但不影响 ESP8266 使用。
+注意：`homework.ino` 里的本地取时函数必须叫 `readLocalTime`（原名 `getLocalTime` 会和 ESP8266 core 的 `getLocalTime(tm*, ms)` 二义性冲突）。并口 LCD 的 `LiquidCrystal` 库在 PCB v11 已不再使用。
 
 ## 本地联调（真后端，已实测通过）
 

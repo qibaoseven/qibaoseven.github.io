@@ -8,7 +8,7 @@ name: build-firmware
 #          编不过不算失败、也不上传产物，只在日志里留证。
 on:
   push:
-    branches: [arduino-hardware-code]
+    branches: [arduino-hardware-code, pcb-hw]
   workflow_dispatch:
 
 permissions:
@@ -43,10 +43,11 @@ jobs:
 
       - name: 安装依赖库
         run: |
-          arduino-cli lib install "MFRC522@1.4.12"
+          # PCB v11：PN532(I2C) + BusIO；MFRC522 仅面包板 RC522 备用路径用到，保留以备回编译。
           arduino-cli lib install "Adafruit PN532@1.3.4"
-          arduino-cli lib install "LiquidCrystal@1.0.7"   # 并口 4 位驱动，不再用 I2C 背板
           arduino-cli lib install "Adafruit BusIO@1.17.4"
+          arduino-cli lib install "MFRC522@1.4.12"
+          # 注：LiquidCrystal@1.0.7 是并口 LCD 时代遗留，现屏为 SSD1306 OLED，已不再安装。
 
       - name: 准备 sketch 目录
         run: |
