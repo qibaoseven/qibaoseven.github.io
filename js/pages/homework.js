@@ -937,13 +937,13 @@ async function showManage() {
         <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin:10px 0;">
             <div><label>日期</label><br>
                 <input type="date" id="hwArrangeDate" value="${fmtDate(new Date())}" style="padding:8px;border:1px solid #ddd;border-radius:8px;"></div>
-            <div><label>学科（按住 Ctrl 可多选）</label><br>
-                <select id="hwArrangeSubjects" multiple size="${Math.min(subjectCount, subjectCount)}" style="padding:8px;border:1px solid #ddd;border-radius:8px;min-width:160px;">
-                    ${Object.entries(subjectNames).map(([k, v]) => `<option value="${k}">${escapeHtml(v)}</option>`).join('')}
+            <div><label>作业项（按住 Ctrl 可多选）</label><br>
+                <select id="hwArrangeItems" multiple size="10" style="padding:8px;border:1px solid #ddd;border-radius:8px;min-width:200px;">
+                    ${renderArrangeItems(meta)}
                 </select></div>
             <div><button class="btn btn-primary" onclick="window.homework.submitArrange()">📬 布置作业</button></div>
         </div>
-        <div style="font-size:12px;color:#999;">布置后当天所有学生该学科记为"未提交"，供学生提交。</div>
+        <div style="font-size:12px;color:#999;">布置的是具体作业项（科目 · 种类）；布置后这些项记为"未交"，学生按项提交。</div>
         <hr style="border:none;border-top:1px dashed #eee;margin:14px 0;">
 
         <h3>✅ 提交登记</h3>
@@ -985,13 +985,46 @@ function refreshRecTypes() {
     typeSel.innerHTML = renderRecTypeOptions(meta, parseInt(sel.value, 10));
 }
 
-// 布置作业：登记当天应交科目，并把该学科所有人的提交位清 0
+// 布置作业：把所有「科目 · 种类」摊平成一项一项的可选项
+// value 形如 "3:0"（科目索引:种类索引），科目没配种类时为 "3:"
+function renderArrangeItems(meta) {
+    const names = (meta && meta.subjectNames) || {};
+    const types = (meta && meta.types) || {};
+    const options = [];
+    Object.entries(names).forEach(([k, v]) => {
+        const list = types[String(k)] || types[k] || [];
+        if (Array.isArray(list) && list.length) {
+            list.forEach((name, idx) => {
+                options.push(`<option value="${k}:${idx}">${escapeHtml(String(v))} · ${escapeHtml(String(name))}</option>`);
+            });
+        } else {
+            options.push(`<option value="${k}:">${escapeHtml(String(v))}</option>`);
+        }
+    });
+    return options.join('');
+}
+
+// 把 "3:0" 这样的选项值解析成 [科目, 种类|null]
+function parseArrangeItem(value) {
+    const parts = String(value).split(':');
+    const subject = parseInt(parts[0], 10);
+    if (isNaN(subject)) return null;
+    const rawType = parts.length > 1 ? parts[1] : '';
+    const type = rawType === '' ? null : parseInt(rawType, 10);
+    if (type !== null && isNaN(type)) return null;
+    return [subject, type];
+}
+
+// 布置作业：登记当天应交的作业项，并把这些人这些项的提交位清 0
 async function submitArrange() {
     const dateEl = document.getElementById('hwArrangeDate');
-    const subjEl = document.getElementById('hwArrangeSubjects');
+    const itemEl = document.getElementById('hwArrangeItems');
     if (!dateEl || !dateEl.value) { alert('请选择日期'); return; }
-    const subjectKeys = Array.from(subjEl.selectedOptions).map(o => o.value);
-    if (!subjectKeys.length) { alert('请选择至少一个学科'); return; }
+    const items = Array.from(itemEl ? itemEl.selectedOptions : [])
+        .map(o => parseArrangeItem(o.value))
+        .filter(Boolean);
+    if (!items.length) { alert('请至少选择一项作业'); return; }
+    const subjectKeys = Array.from(new Set(items.map(it => it[0]))).map(String);
 
     const meta = window.hwManageMeta || (await hwLoadMeta());
     const stuCount = meta.studentCount || 1;
@@ -1024,15 +1057,15 @@ async function submitArrange() {
         dayData.push(row);
     }
 
-    // required_subjects 让后端记住「这一天到底要交哪几科」，刷卡提交时据此校验
+    // required_items 让后端记住「这一天到底要交哪几项作业」，刷卡提交时据此校验
     const r = await hwPost('/day', {
         target_date: date,
         day_data: dayData,
-        required_subjects: subjectKeys.map(Number)
+        required_items: items
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || '布置失败');
-    alert('✅ 已布置 ' + date + ' 的作业（' + subjectKeys.length + ' 科）');
+    alert('✅ 已布置 ' + date + ' 的作业（' + items.length + ' 项）');
     window.homework.showHomework();
 }
 

@@ -464,6 +464,69 @@ async function updateHomework(classStore, studentId, targetDate, subjectId, pass
     return { saved: !!saved, changed, typesDone };
 }
 
+// ============================================
+// 刷卡：只认卡，不认科目
+// 设备一刷一张卡，服务端自己去「今天」的布置里找这一行还没交的下一个项，
+// 记上，返回 changed=true，设备就停下。一次刷卡 = 一项作业。
+// ============================================
+const BJ_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+// 北京时间的今天。Netlify 运行时是 UTC，直接用 new Date() 会差 8 小时
+function bjTodayKey() {
+    const d = new Date(Date.now() + BJ_OFFSET_MS);
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+async function submitSwipe(classStore, studentId, subjectId, typeId, password = null) {
+    if (!password) throw new Error('更新作业需要密码');
+    const homeworkData = await loadHomeworkData(classStore, password);
+    if (!homeworkData || !homeworkData.length) throw new Error('作业系统尚未初始化');
+
+    const day = homeworkData.length - 1;              // 最后一行 = 今天
+    const students = homeworkData[day].length;
+    const subjects = homeworkData[day][0].length;
+    if (studentId <= 0 || studentId >= students) throw new Error(`无效的学生ID: ${studentId}`);
+
+    const date = bjTodayKey();
+    const meta = (await getHomeworkMeta(classStore)) || {};
+    const items = await getRequiredForDate(classStore, date);
+    if (!items.length) return { saved: true, changed: false, noRequired: true, date, items: [] };
+
+    // 卡绑定的就是这一格：学号 + 科目 + 种类（typeId < 0 表示这张卡只绑到科目）
+    const s = Number(subjectId);
+    const t = (typeId === undefined || typeId === null) ? -1 : Number(typeId);
+    if (!Number.isInteger(s) || s < 0 || s >= subjects) throw new Error('这张卡绑的科目超出范围');
+
+    const hit = t >= 0
+        ? items.some(it => it[0] === s && (it[1] === null || it[1] === t))
+        : items.some(it => it[0] === s);
+    if (!hit) {
+        return { saved: true, changed: false, notRequired: true, date, items, item: { subject: s, type: t } };
+    }
+
+    const typeSets = await loadTypeSets(classStore, meta, students);
+    const row = homeworkData[day][studentId];
+    const subjectTypes = typesOf(meta, s);
+    let changed = false;
+
+    if (t < 0 || subjectTypes.length === 0) {
+        changed = row[s] !== 1;
+        row[s] = 1;
+    } else {
+        const before = typeSetFor(typeSets, date, studentId, s);
+        changed = !before.includes(t);
+        if (changed) {
+            typeMark(typeSets, date, studentId, s, [t]);
+            const after = typeSetFor(typeSets, date, studentId, s);
+            row[s] = subjectTypes.every((_, i) => after.includes(i)) ? 1 : 0;
+        }
+    }
+
+    const saved = await saveHomeworkData(classStore, homeworkData, password);
+    if (typeSets.stride > 0) await saveTypeSets(classStore, typeSets);
+    return { saved: !!saved, changed, date, items, item: { subject: s, type: t < 0 ? null : t } };
+}
+
 /**
  * 添加一整天的数据
  */
@@ -628,28 +691,85 @@ async function getRequiredMap(classStore) {
     }
 }
 
-async function getRequiredForDate(classStore, date) {
-    const map = await getRequiredMap(classStore);
-    const list = map[dateKey(date)];
-    return Array.isArray(list)
-        ? list.map(Number).filter(n => Number.isInteger(n) && n >= 0)
-        : [];
+// 「应交作业项」统一成 [科目, 种类|null]；种类为 null 表示整科（兼容旧的纯科目号）
+function normReqItem(entry) {
+    if (Array.isArray(entry)) {
+        const s = Number(entry[0]);
+        const rawT = entry.length > 1 ? entry[1] : null;
+        const t = (rawT === null || rawT === undefined || rawT === '') ? null : Number(rawT);
+        if (!Number.isInteger(s) || s < 0) return null;
+        if (t !== null && (!Number.isInteger(t) || t < 0)) return null;
+        return [s, t];
+    }
+    if (entry && typeof entry === 'object') {
+        const s = Number(entry.s !== undefined ? entry.s : (entry.subject !== undefined ? entry.subject : entry.subject_id));
+        const rawT = entry.t !== undefined ? entry.t : (entry.type !== undefined ? entry.type : entry.type_id);
+        const t = (rawT === null || rawT === undefined || rawT === '') ? null : Number(rawT);
+        if (!Number.isInteger(s) || s < 0) return null;
+        if (t !== null && (!Number.isInteger(t) || t < 0)) return null;
+        return [s, t];
+    }
+    const s = Number(entry);
+    return Number.isInteger(s) && s >= 0 ? [s, null] : null;
 }
 
-async function setRequiredForDate(classStore, date, subjects) {
+function normReqList(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    const seen = new Set();
+    list.forEach(entry => {
+        const item = normReqItem(entry);
+        if (!item) return;
+        const key = item[0] + ':' + (item[1] === null ? '' : item[1]);
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push(item);
+    });
+    return out;
+}
+
+async function getRequiredForDate(classStore, date) {
+    const map = await getRequiredMap(classStore);
+    return normReqList(map[dateKey(date)]);
+}
+
+async function setRequiredForDate(classStore, date, items) {
     const key = dateKey(date);
     const map = await getRequiredMap(classStore);
-    const list = Array.isArray(subjects)
-        ? subjects.map(Number).filter(n => Number.isInteger(n) && n >= 0)
-        : [];
+    const list = normReqList(items);
 
     if (list.length) {
-        map[key] = Array.from(new Set(list)).sort((a, b) => a - b);
+        map[key] = list;
     } else {
-        delete map[key];                  // 传空数组 = 当天没有要交的科目
+        delete map[key];                  // 传空数组 = 当天没有要交的作业
     }
     await classStore.set(REQUIRED_KEY, JSON.stringify(map));
     return map[key] || [];
+}
+
+// 布置作业时把选中作业项的已交位清掉（种类位单独存，不在这里清就会留下旧提交）
+async function resetTypeBitsForDate(classStore, meta, date, items, students = 0) {
+    const list = normReqList(items);
+    if (!list.length) return 0;
+    const store = await loadTypeSets(classStore, meta || null, students || 0);
+    if (!store || !store.stride) return 0;
+    const buf = store.days.get(dateKey(date));
+    if (!buf) return 0;
+    list.forEach(([subject, typeId]) => {
+        const w = (store.widths && store.widths[subject]) || 0;
+        if (!w) return;
+        const limit = Math.min((store.counts && store.counts[subject]) || w * 8, w * 8);
+        for (let sid = 1; sid < store.students; sid++) {
+            const base = sid * store.stride + store.prefix[subject];
+            if (typeId === null) {
+                for (let t = 0; t < limit; t++) buf[base + (t >> 3)] &= ~(1 << (t & 7));
+            } else if (typeId < limit) {
+                buf[base + (typeId >> 3)] &= ~(1 << (typeId & 7));
+            }
+        }
+    });
+    await saveTypeSets(classStore, store);
+    return list.length;
 }
 
 // 统计某天「应交科目」中已提交的条数（学生 1..N，跳过 0 号哨兵）
@@ -890,11 +1010,60 @@ function typeMark(store, dkey, studentId, subjectId, idxs) {
 
 function requiredTotal(meta, studentCount, required) {
     let perStudent = 0;
-    (required || []).forEach(subject => {
+    normReqList(required).forEach(([subject, typeId]) => {
+        if (typeId !== null) { perStudent += 1; return; }
         const n = typesOf(meta, subject).length;
         perStudent += n === 0 ? 1 : n;
     });
     return (studentCount || 0) * perStudent;
+}
+
+// 判断某学生某一项作业（科目·种类）在指定日期是否已交
+// 项级 UI（七个客户端 + 网页）都靠这个精确置灰，不能只看科目位
+function itemSubmitted(homeworkData, meta, typeSets, date, sid, subject, typeId) {
+    if (!homeworkData || !homeworkData.length) return false;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const totalDays = homeworkData.length;
+    const dateFrom = new Date(today);
+    dateFrom.setDate(dateFrom.getDate() - (totalDays - 1));
+    const target = new Date(date);
+    target.setHours(0, 0, 0, 0);
+    const dayIndex = Math.floor((target - dateFrom) / (24 * 60 * 60 * 1000));
+    if (dayIndex < 0 || dayIndex >= totalDays) return false;
+
+    const dkey = dateKey(target);
+    const row = (homeworkData[dayIndex] || [])[sid] || [];
+    const types = typesOf(meta, subject);
+    if (types.length === 0) return subject < row.length && row[subject] === 1;
+    const done = typeSetFor(typeSets, dkey, sid, subject);
+    // typeId 为 null = 这一科没细分种类，整科交齐才算这一项交了
+    if (typeId === null || typeId === undefined || typeId < 0) {
+        return types.every((_, i) => done.includes(i));
+    }
+    return done.includes(typeId);
+}
+
+// 当天「每人每项」的已交矩阵：{ 学号: [与 items 一一对应的 bool] }
+function itemMarksForDate(homeworkData, meta, typeSets, date, items) {
+    const marks = {};
+    if (!homeworkData || !homeworkData.length || !items || !items.length) return marks;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const totalDays = homeworkData.length;
+    const dateFrom = new Date(today);
+    dateFrom.setDate(dateFrom.getDate() - (totalDays - 1));
+    const target = new Date(date);
+    target.setHours(0, 0, 0, 0);
+    const dayIndex = Math.floor((target - dateFrom) / (24 * 60 * 60 * 1000));
+    if (dayIndex < 0 || dayIndex >= totalDays) return marks;
+
+    const day = homeworkData[dayIndex] || [];
+    for (let sid = 1; sid < day.length; sid++) {
+        marks[String(sid)] = items.map(it =>
+            itemSubmitted(homeworkData, meta, typeSets, date, sid, it[0], it[1]));
+    }
+    return marks;
 }
 
 function countSubmittedTyped(homeworkData, meta, typeSets, date, required) {
@@ -915,12 +1084,16 @@ function countSubmittedTyped(homeworkData, meta, typeSets, date, required) {
     let count = 0;
     for (let sid = 1; sid < day.length; sid++) {
         const row = day[sid] || [];
-        required.forEach(subject => {
+        required.forEach(item => {
+            const subject = item[0];
+            const typeId = item[1];
             const types = typesOf(meta, subject);
             if (types.length === 0) {
                 if (subject < row.length && row[subject] === 1) count++;
-            } else {
+            } else if (typeId === null) {
                 count += typeSetFor(typeSets, dkey, sid, subject).filter(i => i < types.length).length;
+            } else if (typeSetFor(typeSets, dkey, sid, subject).includes(typeId)) {
+                count++;
             }
         });
     }
@@ -937,6 +1110,8 @@ module.exports = {
     getHomeworkMeta,
     isHomeworkInitialized,
     updateHomework,
+    submitSwipe,
+    bjTodayKey,
     addDayData,
     getHomeworkData,
     getStudentHomework,
@@ -944,6 +1119,9 @@ module.exports = {
     dateKey,
     getRequiredForDate,
     setRequiredForDate,
+    resetTypeBitsForDate,
+    normReqItem,
+    normReqList,
     countSubmittedForDate,
     typesOf,
     loadTypeSets,
@@ -951,5 +1129,7 @@ module.exports = {
     typeSetFor,
     typeMark,
     requiredTotal,
-    countSubmittedTyped
+    countSubmittedTyped,
+    itemSubmitted,
+    itemMarksForDate
 };

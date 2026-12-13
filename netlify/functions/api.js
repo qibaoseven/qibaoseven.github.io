@@ -15,6 +15,8 @@ const {
     dateKey,
     getRequiredForDate,
     setRequiredForDate,
+    resetTypeBitsForDate,
+    normReqList,
     countSubmittedForDate,
     countSubmittedTyped,
     requiredTotal,
@@ -742,15 +744,17 @@ exports.handler = async (event) => {
             }
 
             const meta = await getHomeworkMeta(classStore);
-            const required = await getRequiredForDate(classStore, date);
+            const items = await getRequiredForDate(classStore, date);
+            // 设备只认科目号：把项级清单压成科目并集返回，total 仍按项数算
+            const required = Array.from(new Set(items.map(it => it[0]))).sort((a, b) => a - b);
 
             let submitted = 0;
-            if (required.length && meta) {
+            if (items.length && meta) {
                 try {
                     const result = await getHomeworkData(classStore, password);
                     if (result.exists) {
                         const typeSets = await loadTypeSets(classStore, meta, result.data[0] ? result.data[0].length : 0);
-                        submitted = countSubmittedTyped(result.data, meta, typeSets, date, required);
+                        submitted = countSubmittedTyped(result.data, meta, typeSets, date, items);
                     }
                 } catch (e) {
                     // 数据解不开就当 0，不影响设备拿到应交科目
@@ -761,11 +765,12 @@ exports.handler = async (event) => {
                 class_id: classId,
                 date,
                 required,
+                items,
                 subjectNames: meta ? meta.subjectNames : {},
                 types: meta ? (meta.types || {}) : {},
                 studentCount: meta ? meta.studentCount : 0,
                 submitted,
-                total: requiredTotal(meta, meta ? meta.studentCount : 0, required)
+                total: requiredTotal(meta, meta ? meta.studentCount : 0, items)
             });
         }
 
@@ -990,25 +995,30 @@ exports.handler = async (event) => {
                     return handleResponse(400, { error: `无效的学生ID: ${student_id}` });
                 }
                 
-                // 提交前先查「今天这门课要不要交」，不交就不写库（409）
-                const required = await getRequiredForDate(classStore, target_date);
-                const subjectId = Number(subject_id);
-                if (!required.length || !required.includes(subjectId)) {
-                    return handleResponse(409, {
-                        error: 'not needed to send',
-                        code: 'SUBJECT_NOT_REQUIRED',
-                        target_date: dateKey(target_date),
-                        subject_id: subjectId,
-                        required
-                    });
-                }
-                
                 const rawType = payload.type_id !== undefined ? payload.type_id
                     : (payload.homework_type !== undefined ? payload.homework_type : payload.type);
                 const typeId = (rawType === undefined || rawType === null || rawType === '')
                     ? null : Number(rawType);
                 if (typeId !== null && (!Number.isInteger(typeId) || typeId < 0)) {
                     return handleResponse(400, { error: '无效的作业种类' });
+                }
+
+                // 提交前先查「今天这一项作业要不要交」，不交就不写库（409）
+                // 设备刷卡只上报科目（没有种类），按「该科目当天有布置就放行」处理，记为整科
+                const required = await getRequiredForDate(classStore, target_date);
+                const subjectId = Number(subject_id);
+                const allowed = typeId === null
+                    ? required.some(it => it[0] === subjectId)
+                    : required.some(it => it[0] === subjectId && (it[1] === null || it[1] === typeId));
+                if (!required.length || !allowed) {
+                    return handleResponse(409, {
+                        error: 'not needed to send',
+                        code: 'SUBJECT_NOT_REQUIRED',
+                        target_date: dateKey(target_date),
+                        subject_id: subjectId,
+                        required: Array.from(new Set(required.map(it => it[0]))).sort((a, b) => a - b),
+                        items: required
+                    });
                 }
 
                 const result = await updateHomework(classStore, Number(resolvedId), target_date, subject_id, password, typeId);
@@ -1039,8 +1049,8 @@ exports.handler = async (event) => {
             const classIdMatch = requestPath.match(/class_\d+/);
             const classId = classIdMatch ? classIdMatch[0] : '';
             
-            // required_subjects: 可选。传了就覆盖当天「应交科目」清单；不传保持原状
-            const { day_data, target_date, required_subjects } = JSON.parse(body);
+            // required_items: 可选，[[科目,种类], ...]，种类 null = 整科；也兼容旧的 required_subjects（纯科目号）
+            const { day_data, target_date, required_subjects, required_items } = JSON.parse(body);
             
             if (!day_data || !Array.isArray(day_data)) {
                 return handleResponse(400, { error: '缺少必要参数: day_data' });
@@ -1061,15 +1071,25 @@ exports.handler = async (event) => {
             
             try {
                 const result = await addDayData(classStore, day_data, target_date, password);
-                let required = null;
+                let items = null;
+                const targetDate = target_date || new Date();
                 if (result) {
-                    if (required_subjects !== undefined) {
-                        required = await setRequiredForDate(classStore, target_date || new Date(), required_subjects);
+                    if (required_items !== undefined || required_subjects !== undefined) {
+                        const raw = required_items !== undefined ? required_items : required_subjects;
+                        items = await setRequiredForDate(classStore, targetDate, raw);
+                        // 布置 = 这些项记为未交，种类位也要清，否则上一轮的提交会残留
+                        try {
+                            const meta = await getHomeworkMeta(classStore);
+                            await resetTypeBitsForDate(classStore, meta, targetDate, items,
+                                meta ? meta.studentCount : 0);
+                        } catch (e) { /* 位图清不动不影响布置结果 */ }
                     }
+                    const finalItems = items || await getRequiredForDate(classStore, targetDate);
                     return handleResponse(200, {
                         message: '添加成功',
-                        target_date: target_date || new Date().toISOString().split('T')[0],
-                        required: required || await getRequiredForDate(classStore, target_date || new Date())
+                        target_date: targetDate.toISOString().split('T')[0],
+                        required: Array.from(new Set(finalItems.map(it => it[0]))).sort((a, b) => a - b),
+                        items: finalItems
                     });
                 } else {
                     return handleResponse(500, { error: '保存失败' });
