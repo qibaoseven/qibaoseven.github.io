@@ -108,9 +108,89 @@ inline bool validStudentId(const std::string& sid) {
 
 inline std::string journalKey(const std::string& sid) { return "journal_" + sid; }
 
-inline std::string readJournal(LocalStore& store, const std::string& sid) {
+// 落盘格式前缀：带前缀的是密文，不带的按老明文处理
+inline const std::string JN_STORE_PREFIX = "JNSF1:";
+
+// 读历程：0=成功 1=需要密码 2=密码错误
+inline int readJournal(LocalStore& store, const std::string& sid,
+                       const std::string& password, std::string& out) {
+  out.clear();
   auto raw = store.get(journalKey(sid));
-  return raw ? *raw : std::string();
+  if (!raw || raw->empty()) return 0;
+  const std::string& v = *raw;
+  if (v.rfind(JN_STORE_PREFIX, 0) != 0) {   // 老明文，直接返回
+    out = v;
+    return 0;
+  }
+  if (password.empty()) return 1;
+  std::vector<uint8_t> key = deriveKey(password);
+  std::vector<uint8_t> plain;
+  AesGcm gcm;
+  if (!gcm.decrypt(key, v.substr(JN_STORE_PREFIX.size()), plain)) return 2;
+  if (plain.size() < 4 || memcmp(plain.data(), "JNSF", 4) != 0) return 2;
+  out.assign(plain.begin() + 4, plain.end());
+  return 0;
+}
+
+// 写历程：一律加密，返回落盘内容
+inline std::string writeJournal(LocalStore& store, const std::string& sid,
+                                const std::string& plain, const std::string& password) {
+  std::vector<uint8_t> key = deriveKey(password);
+  std::vector<uint8_t> payload;
+  payload.push_back('J');
+  payload.push_back('N');
+  payload.push_back('S');
+  payload.push_back('F');
+  payload.insert(payload.end(), plain.begin(), plain.end());
+  std::vector<uint8_t> iv;
+  randomBytes(12, iv);
+  std::string stored = JN_STORE_PREFIX + AesGcm().encrypt(key, iv, payload);
+  store.set(journalKey(sid), stored);
+  return stored;
+}
+
+// 统计历程存储形态（网页端据此判断要不要迁移）
+inline json inspectJournals(LocalStore& store, const std::vector<std::string>& ids) {
+  int legacy = 0, encrypted = 0, empty = 0, total = 0;
+  for (const auto& sid : ids) {
+    if (!validStudentId(sid)) continue;
+    total++;
+    auto v = store.get(journalKey(sid));
+    if (!v || v->empty()) empty++;
+    else if (v->rfind(JN_STORE_PREFIX, 0) == 0) encrypted++;
+    else legacy++;
+  }
+  json out;
+  out["legacy"] = legacy;
+  out["encrypted"] = encrypted;
+  out["empty"] = empty;
+  out["total"] = total;
+  return out;
+}
+
+// 把明文历程原地改写成密文（旧明文不保留），幂等
+inline json migrateJournals(LocalStore& store, const std::vector<std::string>& ids,
+                            const std::string& password) {
+  int migrated = 0, skipped = 0, empty = 0;
+  json failed = json::array();
+  for (const auto& sid : ids) {
+    if (!validStudentId(sid)) continue;
+    auto v = store.get(journalKey(sid));
+    if (!v || v->empty()) { empty++; continue; }
+    if (v->rfind(JN_STORE_PREFIX, 0) == 0) { skipped++; continue; }
+    try {
+      writeJournal(store, sid, *v, password);
+      migrated++;
+    } catch (...) {
+      failed.push_back(sid);
+    }
+  }
+  json out;
+  out["migrated"] = migrated;
+  out["skipped"] = skipped;
+  out["empty"] = empty;
+  out["failed"] = failed;
+  return out;
 }
 
 const size_t JOURNAL_MAX_LEN = 200000;

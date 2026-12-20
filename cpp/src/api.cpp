@@ -72,6 +72,10 @@ Response handleApi(const Request& req, const AppState& st, bool& matched) {
     if (m == "POST" && has(p, "/api/class/") && has(p, "/homework/day")) return routeHomeworkDay(req, st);
 
     // 历程
+    // journal-status / journal-migrate 必须排在 /journal 之前，
+    // 否则会被「has(p, "/journal")」的宽匹配吃掉
+    if (m == "GET" && has(p, "/api/class/") && has(p, "/journal-status")) return routeJournalStatus(req, st);
+    if (m == "POST" && has(p, "/api/class/") && has(p, "/journal-migrate")) return routeJournalMigrate(req, st);
     if (m == "GET" && has(p, "/api/class/") && has(p, "/journal/")) return routeJournalOne(req, st);
     if (m == "GET" && has(p, "/api/class/") && has(p, "/journals")) return routeJournalsBatch(req, st);
     if (m == "POST" && has(p, "/api/class/") && has(p, "/journal")) return routeJournalAppend(req, st);
