@@ -9,6 +9,8 @@ const {
     getHomeworkMeta,
     isHomeworkInitialized,
     updateHomework,
+    submitSwipe,
+    bjTodayKey,
     addDayData,
     getHomeworkData,
     getStudentHomework,
@@ -20,13 +22,16 @@ const {
     countSubmittedForDate,
     countSubmittedTyped,
     requiredTotal,
-    loadTypeSets
+    loadTypeSets,
+    itemMarksForDate
 } = require('./homework');
 const {
     getJournal,
     getJournals,
     appendJournal,
     exportJournals,
+    inspectJournals,
+    migrateJournals,
     normalizeStudentId
 } = require('./journal');
 const {
@@ -97,6 +102,32 @@ async function verifyToken(token) {
     }
     
     return !tokens.used.includes(token);
+}
+
+/**
+ * 班级密码校验：x-password 用于解密，x-password-hash 用于比对。
+ * 与主数据 / 作业端点同一套口径。
+ * 历史班级没有 password_hash 时，只能靠调用方解密失败来兜底。
+ * @returns {Promise<{ok:boolean, password?:string, status?:number, error?:string}>}
+ */
+async function requireClassPassword(classStore, headers) {
+    // Netlify 一般会把 header 键小写化，但不同运行时不一定，两种都认
+    const password = headers['x-password'] || headers['X-Password'];
+    const passwordHash = headers['x-password-hash'] || headers['X-Password-Hash'];
+
+    if (!password) {
+        return { ok: false, status: 400, error: '缺少密码参数' };
+    }
+    if (!passwordHash) {
+        return { ok: false, status: 400, error: '缺少密码哈希参数' };
+    }
+
+    const storedHash = await classStore.get('password_hash');
+    if (storedHash && passwordHash !== storedHash) {
+        return { ok: false, status: 401, error: '密码错误' };
+    }
+
+    return { ok: true, password };
 }
 
 /**
@@ -605,9 +636,13 @@ exports.handler = async (event) => {
                     type: typeId === null ? 0 : typeId
                 });
 
-                // 可选：绑卡同时登记作业（学科 + 可选作业种类）
+                // 绑卡只管绑卡，不顺手把人记成已交。
+                // 三维绑卡必须传 subject_id/type_id，若沿用「传了就登记」，
+                // 老师一发卡就等于替学生交了作业，刷卡反而提示「之前就交过了」。
+                // 想同时登记的调用方显式传 submit: true。
                 let submission = null;
-                if (subjectId !== null) {
+                const alsoSubmit = payload.submit === true || payload.also_submit === true;
+                if (alsoSubmit && subjectId !== null) {
                     const targetDate = payload.target_date || dateKey(new Date());
                     const sidNum = Number(studentId);
                     if (!Number.isInteger(sidNum) || sidNum < 0) {
@@ -749,12 +784,18 @@ exports.handler = async (event) => {
             const required = Array.from(new Set(items.map(it => it[0]))).sort((a, b) => a - b);
 
             let submitted = 0;
+            let itemsSubmitted = 0;
             if (items.length && meta) {
                 try {
                     const result = await getHomeworkData(classStore, password);
                     if (result.exists) {
                         const typeSets = await loadTypeSets(classStore, meta, result.data[0] ? result.data[0].length : 0);
-                        submitted = countSubmittedTyped(result.data, meta, typeSets, date, items);
+                        itemsSubmitted = countSubmittedTyped(result.data, meta, typeSets, date, items);
+                        // 设备那边一格 = "某学生的某科"，按格子数报，跟它自己的 total 对得上
+                        const lastDay = result.data[result.data.length - 1] || [];
+                        for (const row of lastDay) {
+                            for (const s of required) if (row[s] === 1) submitted++;
+                        }
                     }
                 } catch (e) {
                     // 数据解不开就当 0，不影响设备拿到应交科目
@@ -770,7 +811,58 @@ exports.handler = async (event) => {
                 types: meta ? (meta.types || {}) : {},
                 studentCount: meta ? meta.studentCount : 0,
                 submitted,
-                total: requiredTotal(meta, meta ? meta.studentCount : 0, items)
+                total: required.length * (meta ? meta.studentCount : 0),
+                itemsTotal: requiredTotal(meta, meta ? meta.studentCount : 0, items),
+                itemsSubmitted
+            });
+        }
+
+        // GET /api/class/{id}/homework/items?date=YYYY-MM-DD
+        // 当天「每人每项」的已交矩阵。项级 UI 靠它精确置灰，不能只看科目位。
+        if (httpMethod === 'GET' && requestPath.includes('/api/class/') && requestPath.includes('/homework/items')) {
+            const classIdMatch = requestPath.match(/class_\d+/);
+            const classId = classIdMatch ? classIdMatch[0] : '';
+            if (!classId) return handleResponse(401, { error: 'class not right', code: 'CLASS_NOT_RIGHT' });
+
+            const url = new URL(requestPath, 'http://localhost');
+            const dateParam = url.searchParams.get('date') || '';
+            const date = /^\d{4}-\d{2}-\d{2}$/.test(dateParam) ? dateParam : dateKey();
+
+            const password = headers['x-password'];
+            const passwordHash = headers['x-password-hash'];
+            if (!password || !passwordHash) return handleResponse(401, { error: '需要密码验证' });
+
+            const classStore = await getStoreForClass(classId);
+            const storedHash = await classStore.get('password_hash');
+            const classData = await classStore.get('data');
+            if (!classData) return handleResponse(401, { error: 'class not right', code: 'CLASS_NOT_RIGHT' });
+            if (storedHash && passwordHash !== storedHash) {
+                return handleResponse(401, { error: '密码错误', code: 'BAD_PASSWORD' });
+            }
+
+            const meta = await getHomeworkMeta(classStore);
+            const items = await getRequiredForDate(classStore, date);
+            let marks = {};
+            if (items.length && meta) {
+                try {
+                    const result = await getHomeworkData(classStore, password);
+                    if (result.exists) {
+                        const typeSets = await loadTypeSets(classStore, meta, result.data[0] ? result.data[0].length : 0);
+                        marks = itemMarksForDate(result.data, meta, typeSets, date, items);
+                    }
+                } catch (e) {
+                    // 解不开就当全未交，别挡住界面
+                }
+            }
+
+            return handleResponse(200, {
+                class_id: classId,
+                date,
+                items,
+                subjectNames: meta ? meta.subjectNames : {},
+                types: meta ? (meta.types || {}) : {},
+                studentCount: meta ? meta.studentCount : 0,
+                marks
             });
         }
 
@@ -778,7 +870,8 @@ exports.handler = async (event) => {
         // 获取班级所有作业数据
         if (httpMethod === 'GET' && requestPath.includes('/api/class/') && requestPath.includes('/homework') && 
             !requestPath.includes('/meta') && !requestPath.includes('/status') && !requestPath.includes('/student') &&
-            !requestPath.includes('/required') && !requestPath.includes('/raw')) {
+            !requestPath.includes('/required') && !requestPath.includes('/raw') &&
+            !requestPath.includes('/items')) {
             const classIdMatch = requestPath.match(/class_\d+/);
             const classId = classIdMatch ? classIdMatch[0] : '';
             
@@ -954,7 +1047,9 @@ exports.handler = async (event) => {
             if (student_id === undefined && rawUid === undefined) {
                 return handleResponse(400, { error: '缺少学生标识: 需要 student_id 或 uid' });
             }
-            if (!target_date || subject_id === undefined) {
+            // 设备刷卡：只认卡，科目和日期都不看，服务端按「今天」自己找这一行下一个没交的项
+            const isSwipe = student_id === undefined;
+            if (!isSwipe && (!target_date || subject_id === undefined)) {
                 return handleResponse(400, { error: '缺少必要参数: target_date, subject_id' });
             }
             
@@ -979,6 +1074,7 @@ exports.handler = async (event) => {
             try {
                 // 用 uid 认人：把 UID 反查成学号
                 let resolvedId = student_id;
+                let cardHit = null;
                 if (student_id === undefined) {
                     const meta = await getHomeworkMeta(classStore);
                     const store = await loadUuids(classStore, meta);
@@ -986,15 +1082,54 @@ exports.handler = async (event) => {
                     if (!bytes) {
                         return handleResponse(400, { error: '缺少或非法的 uid（1~7 字节）' });
                     }
-                    const hit = findUid(store, bytes);
-                    if (!hit) {
+                    cardHit = findUid(store, bytes);
+                    if (!cardHit) {
                         return handleResponse(404, { error: '该 UID 尚未绑定学号', code: 'UID_NOT_BOUND' });
                     }
-                    resolvedId = hit.sid;
+                    resolvedId = cardHit.sid;
                 } else if (!Number.isInteger(Number(student_id)) || Number(student_id) <= 0) {
                     return handleResponse(400, { error: `无效的学生ID: ${student_id}` });
                 }
-                
+
+                // 刷卡路径：卡本身绑死了「学号 + 科目 + 种类」，直接拿这一格去登记
+                if (isSwipe) {
+                    // 老卡只绑了学号（subject = -1），退回用请求里的科目、按整科记
+                    const cardSubject = cardHit.subject >= 0 ? cardHit.subject
+                        : (subject_id !== undefined ? Number(subject_id) : -1);
+                    if (cardSubject < 0) {
+                        return handleResponse(400, { error: '这张卡只绑了学号，没绑科目，请重新绑卡' });
+                    }
+                    const swipe = await submitSwipe(classStore, Number(resolvedId), cardSubject, cardHit.type, password);
+                    if (swipe.noRequired) {
+                        return handleResponse(409, {
+                            error: '今天没有布置作业',
+                            code: 'NO_HOMEWORK_TODAY',
+                            target_date: swipe.date,
+                            required: [],
+                            items: []
+                        });
+                    }
+                    if (swipe.notRequired) {
+                        return handleResponse(409, {
+                            error: '这一项今天不用交',
+                            code: 'ITEM_NOT_REQUIRED',
+                            target_date: swipe.date,
+                            subject_id: cardSubject,
+                            type_id: cardHit.type >= 0 ? cardHit.type : null,
+                            required: Array.from(new Set(swipe.items.map(it => it[0]))).sort((a, b) => a - b),
+                            items: swipe.items
+                        });
+                    }
+                    return handleResponse(200, {
+                        message: swipe.changed ? '更新成功' : '这一项之前就交过了',
+                        student_id: Number(resolvedId),
+                        target_date: swipe.date,
+                        subject_id: cardSubject,
+                        type_id: cardHit.type >= 0 ? cardHit.type : null,
+                        changed: !!swipe.changed
+                    });
+                }
+
                 const rawType = payload.type_id !== undefined ? payload.type_id
                     : (payload.homework_type !== undefined ? payload.homework_type : payload.type);
                 const typeId = (rawType === undefined || rawType === null || rawType === '')
@@ -1072,7 +1207,12 @@ exports.handler = async (event) => {
             try {
                 const result = await addDayData(classStore, day_data, target_date, password);
                 let items = null;
+                // 前端传的是 "YYYY-MM-DD" 字符串；原来这里直接 toISOString()，
+                // 字符串没有这个方法 -> 数据其实写进去了，响应却 400，网页提示「布置失败」。
                 const targetDate = target_date || new Date();
+                const targetDateStr = /^\d{4}-\d{2}-\d{2}$/.test(String(targetDate))
+                    ? String(targetDate)
+                    : dateKey(targetDate instanceof Date ? targetDate : new Date());
                 if (result) {
                     if (required_items !== undefined || required_subjects !== undefined) {
                         const raw = required_items !== undefined ? required_items : required_subjects;
@@ -1087,7 +1227,7 @@ exports.handler = async (event) => {
                     const finalItems = items || await getRequiredForDate(classStore, targetDate);
                     return handleResponse(200, {
                         message: '添加成功',
-                        target_date: targetDate.toISOString().split('T')[0],
+                        target_date: targetDateStr,
                         required: Array.from(new Set(finalItems.map(it => it[0]))).sort((a, b) => a - b),
                         items: finalItems
                     });
@@ -1103,15 +1243,74 @@ exports.handler = async (event) => {
         }
         
         // ============================================
-        // 学生历程接口（纯文本 · 只可追加）
+        // 学生历程接口（AES-256-GCM 加密 · 只可追加）
         // 无删除/覆盖接口，数据只在追加时增长
+        // 全部接口与主数据/作业同一套鉴权：x-password + x-password-hash
         // ============================================
+
+        // GET /api/class/{id}/journal-status?ids=1,2,3
+        // 探测存储形态，网页端据此判断是否需要把旧版明文迁移成密文
+        if (httpMethod === 'GET' && requestPath.includes('/api/class/') && requestPath.includes('/journal-status')) {
+            const classIdMatch = requestPath.match(/class_\d+/);
+            const classId = classIdMatch ? classIdMatch[0] : '';
+            if (!classId) {
+                return handleResponse(400, { error: '缺少班级 ID' });
+            }
+
+            const classStore = await getStoreForClass(classId);
+            const auth = await requireClassPassword(classStore, headers);
+            if (!auth.ok) {
+                return handleResponse(auth.status, { error: auth.error });
+            }
+
+            const url = new URL(requestPath, 'http://localhost');
+            const ids = (url.searchParams.get('ids') || '').split(',').map(s => s.trim()).filter(Boolean);
+            if (ids.length > 500) {
+                return handleResponse(400, { error: '一次最多检查 500 名学生' });
+            }
+
+            const stat = await inspectJournals(classStore, ids);
+            return handleResponse(200, stat);
+        }
+
+        // POST /api/class/{id}/journal-migrate
+        // 把旧版明文历程原地改写成密文 —— 旧明文不保留，幂等
+        if (httpMethod === 'POST' && requestPath.includes('/api/class/') && requestPath.includes('/journal-migrate')) {
+            const classIdMatch = requestPath.match(/class_\d+/);
+            const classId = classIdMatch ? classIdMatch[0] : '';
+            if (!classId) {
+                return handleResponse(400, { error: '缺少班级 ID' });
+            }
+
+            const classStore = await getStoreForClass(classId);
+            const auth = await requireClassPassword(classStore, headers);
+            if (!auth.ok) {
+                return handleResponse(auth.status, { error: auth.error });
+            }
+
+            let payload = {};
+            try { payload = JSON.parse(body || '{}'); } catch (e) { payload = {}; }
+            const ids = Array.isArray(payload.ids) ? payload.ids : [];
+            if (ids.length > 500) {
+                return handleResponse(400, { error: '一次最多迁移 500 名学生' });
+            }
+
+            try {
+                const result = await migrateJournals(classStore, ids, auth.password);
+                return handleResponse(200, result);
+            } catch (e) {
+                return handleResponse(401, { error: e.message });
+            }
+        }
 
         // GET /api/class/{id}/journal/{studentId}
         // 读取某个学生的历程全文
         if (httpMethod === 'GET' && requestPath.includes('/api/class/') && requestPath.includes('/journal/')) {
             const classIdMatch = requestPath.match(/class_\d+/);
             const classId = classIdMatch ? classIdMatch[0] : '';
+            if (!classId) {
+                return handleResponse(400, { error: '缺少班级 ID' });
+            }
 
             const sidMatch = requestPath.match(/\/journal\/([A-Za-z0-9_-]+)/);
             const studentId = normalizeStudentId(sidMatch ? sidMatch[1] : null);
@@ -1120,7 +1319,17 @@ exports.handler = async (event) => {
             }
 
             const classStore = await getStoreForClass(classId);
-            const text = await getJournal(classStore, studentId);
+            const auth = await requireClassPassword(classStore, headers);
+            if (!auth.ok) {
+                return handleResponse(auth.status, { error: auth.error });
+            }
+
+            let text;
+            try {
+                text = await getJournal(classStore, studentId, auth.password);
+            } catch (e) {
+                return handleResponse(401, { error: e.message });
+            }
 
             return handleResponse(200, {
                 student_id: studentId,
@@ -1134,6 +1343,9 @@ exports.handler = async (event) => {
         if (httpMethod === 'GET' && requestPath.includes('/api/class/') && requestPath.includes('/journals')) {
             const classIdMatch = requestPath.match(/class_\d+/);
             const classId = classIdMatch ? classIdMatch[0] : '';
+            if (!classId) {
+                return handleResponse(400, { error: '缺少班级 ID' });
+            }
 
             const url = new URL(requestPath, 'http://localhost');
             const idsParam = url.searchParams.get('ids') || '';
@@ -1144,7 +1356,17 @@ exports.handler = async (event) => {
             }
 
             const classStore = await getStoreForClass(classId);
-            const journals = await getJournals(classStore, ids);
+            const auth = await requireClassPassword(classStore, headers);
+            if (!auth.ok) {
+                return handleResponse(auth.status, { error: auth.error });
+            }
+
+            let journals;
+            try {
+                journals = await getJournals(classStore, ids, auth.password);
+            } catch (e) {
+                return handleResponse(401, { error: e.message });
+            }
 
             const result = {};
             Object.entries(journals).forEach(([sid, text]) => {
@@ -1159,6 +1381,9 @@ exports.handler = async (event) => {
         if (httpMethod === 'POST' && requestPath.includes('/api/class/') && requestPath.includes('/journal')) {
             const classIdMatch = requestPath.match(/class_\d+/);
             const classId = classIdMatch ? classIdMatch[0] : '';
+            if (!classId) {
+                return handleResponse(400, { error: '缺少班级 ID' });
+            }
 
             const payload = JSON.parse(body || '{}');
             const studentId = normalizeStudentId(payload.student_id);
@@ -1172,13 +1397,17 @@ exports.handler = async (event) => {
             }
 
             const classStore = await getStoreForClass(classId);
+            const auth = await requireClassPassword(classStore, headers);
+            if (!auth.ok) {
+                return handleResponse(auth.status, { error: auth.error });
+            }
 
             try {
                 const result = await appendJournal(classStore, studentId, content, {
                     operator: payload.operator || '',
                     operator_role: payload.operator_role || '',
                     operator_name: payload.operator_name || ''
-                });
+                }, auth.password);
 
                 return handleResponse(200, {
                     message: '已追加',
@@ -1188,7 +1417,7 @@ exports.handler = async (event) => {
                     length: result.length
                 });
             } catch (e) {
-                return handleResponse(400, { error: e.message });
+                return handleResponse(401, { error: e.message });
             }
         }
 
@@ -1197,6 +1426,9 @@ exports.handler = async (event) => {
         if (httpMethod === 'GET' && requestPath.includes('/api/class/') && requestPath.includes('/journal-export')) {
             const classIdMatch = requestPath.match(/class_\d+/);
             const classId = classIdMatch ? classIdMatch[0] : '';
+            if (!classId) {
+                return handleResponse(400, { error: '缺少班级 ID' });
+            }
 
             const url = new URL(requestPath, 'http://localhost');
             const idsParam = url.searchParams.get('ids') || '';
@@ -1207,7 +1439,17 @@ exports.handler = async (event) => {
             const students = ids.map((id, i) => ({ id, name: names[i] || '' }));
 
             const classStore = await getStoreForClass(classId);
-            const result = await exportJournals(classStore, students);
+            const auth = await requireClassPassword(classStore, headers);
+            if (!auth.ok) {
+                return handleResponse(auth.status, { error: auth.error });
+            }
+
+            let result;
+            try {
+                result = await exportJournals(classStore, students, auth.password);
+            } catch (e) {
+                return handleResponse(401, { error: e.message });
+            }
 
             const stamp = new Date().toISOString().split('T')[0];
             return {

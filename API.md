@@ -503,13 +503,25 @@ curl -X POST "$BASE/api/class/$CLASS/uuids/add" \
 
 前端初始化页会按年级预设勾科目、给每科列默认作业种类（默认不勾选），也可以手动添加。
 
-## 4. 学生历程接口（纯文本 · 只可追加）
+## 4. 学生历程接口（AES-256-GCM 加密 · 只可追加）
 
-> **设计原则**：历程以**纯文本**存储（不加密、不压缩），因此读写都**不需要班级密码**。
-> 班级密码已经把整班数据加密封住了，历程若再加密，「直接看文本」的诉求就落空了。
+> **v0.47 变更**：历程改为**加密存储**，四个接口一律**需要班级密码**，与主数据、作业同一套鉴权。
+> 落盘内容是 `JNSF1:` + `AES-256-GCM` 密文的 base64（密钥由班级密码 HMAC-SHA256 派生）。
+> 历史班级里 v0.46 及更早写入的明文仍可读取（向后兼容），第一次追加时会自动以密文回写完成迁移。
 > 每份历程存在班级存储桶的 `journal_{学号}` 键上。
 
 **没有任何删除、覆盖或清空接口** —— 数据只会因追加而增长。
+
+### 4.0 鉴权（本节所有接口通用）
+
+请求必须带两个头，缺任意一个返 **400**，哈希与 `password_hash` 不符返 **401**：
+
+| 头 | 说明 |
+|----|------|
+| `X-Password` | 班级明文密码，用于解密历程 |
+| `X-Password-Hash` | 密码的 SHA-256 十六进制，用于服务端比对 |
+
+历史班级若没有 `password_hash`，只能靠解密失败兜底（密码错同样返 401）。
 
 ### 4.1 读取单个学生的历程
 `GET /api/class/{id}/journal/{studentId}`
@@ -518,9 +530,11 @@ curl -X POST "$BASE/api/class/$CLASS/uuids/add" \
 |------|------|------|
 | `{id}` | 路径 | 班级 ID |
 | `{studentId}` | 路径 | 学号，仅允许 `[A-Za-z0-9_-]{1,32}` |
+| `X-Password` / `X-Password-Hash` | 头 | 必填，见 4.0 |
 
 ```bash
-curl "$DOMAIN/api/class/$CID/journal/1"
+curl -H "X-Password: $PWD" -H "X-Password-Hash: $PWD_HASH" \
+  "$DOMAIN/api/class/$CID/journal/1"
 ```
 ```json
 { "student_id": "1", "journal": "[2026/10/10 08:12:00] 今天值日很认真\n", "length": 33 }
@@ -531,7 +545,7 @@ curl "$DOMAIN/api/class/$CID/journal/1"
 ### 4.2 批量读取多名学生
 `GET /api/class/{id}/journals?ids=1,2,3`
 
-一次最多 200 名学生。返回按学号索引的对象：
+一次最多 200 名学生，鉴权同 4.0。返回按学号索引的对象：
 
 ```json
 { "journals": { "1": { "journal": "...", "length": 33 }, "2": { "journal": "", "length": 0 } } }
@@ -542,12 +556,14 @@ curl "$DOMAIN/api/class/$CID/journal/1"
 
 | 字段 | 必填 | 说明 |
 |------|------|------|
-| `student_id` | ✅ | 学号 |
+| `student_id` | ✅ | 学号，字符串或整数均可 |
 | `content` | ✅ | 追加内容，纯空格会被拒绝 |
 | `operator` / `operator_name` / `operator_role` | ❌ | 记录人信息，用于行首标注 |
+| `X-Password` / `X-Password-Hash` | 头 ✅ | 必填，见 4.0 |
 
 ```bash
 curl -X POST -H "Content-Type: application/json" \
+  -H "X-Password: $PWD" -H "X-Password-Hash: $PWD_HASH" \
   -d '{"student_id":"1","content":"今天主动帮同学讲题","operator_name":"李老师","operator_role":"admin"}' \
   $DOMAIN/api/class/$CID/journal
 ```
@@ -565,7 +581,7 @@ curl -X POST -H "Content-Type: application/json" \
 ### 4.4 导出全班历程为纯文本
 `GET /api/class/{id}/journal-export?ids=1,2&names=方梦圆,姚伽悦`
 
-返回 `text/plain` 附件，内容按学生分节：
+鉴权同 4.0（返回的是解密后的明文，传输本身靠密码头保护）。返回 `text/plain` 附件，内容按学生分节：
 
 ```
 ========================================
@@ -588,8 +604,8 @@ curl -X POST -H "Content-Type: application/json" \
 | `user` | 仅自己（由 `student_id` 绑定） | 仅自己 | ❌ |
 | `admin` / `root` | 全班任何人 | 任何人 | ❌ |
 
-> ⚠️ 权限在前端按角色渲染视图；后端接口本身不做角色校验（与本站其他接口一致，
-> 安全边界是班级密码 + 学号绑定）。**"不能删除"是结构性的** —— 因为根本不存在删除接口。
+> ⚠️ 权限在前端按角色渲染视图；后端接口只校验班级密码、不做角色校验（与本站其他接口一致）。
+> 安全边界是**班级密码 + 学号绑定**。**"不能删除"是结构性的** —— 因为根本不存在删除接口。
 
 ---
 

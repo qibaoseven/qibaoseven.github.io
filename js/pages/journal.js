@@ -174,6 +174,9 @@ async function showJournal() {
 
     window.jnTarget = manager ? String(myId || '') : String(myId);
 
+    // 进页面先确认存储形态：v0.46 及更早写的是明文，检测到就自动迁成密文
+    await jnEnsureMigrated();
+
     try {
         if (manager) {
             // 管理员：先看全班名单（一人一个长度概览），再下钻
@@ -185,6 +188,53 @@ async function showJournal() {
         content.innerHTML = `<div class="content-card"><h2 class="card-title">📖 学生历程</h2>
             <p style="color:#ff4e4e;">加载失败：${jnEscape(e.message)}</p>
             <p style="color:#888;">请退出后重新进入班级，或检查网络。</p></div>`;
+    }
+}
+
+// ---------- 旧版明文自动迁移 ----------
+// v0.47 把历程改成 AES-256-GCM 加密。老班级里 v0.46 及更早写的是明文，
+// 这里进页面时探测一次，检测到就原地改写成密文（旧明文被覆盖，不再保留）。
+let jnMigrateChecked = false;
+
+async function jnEnsureMigrated() {
+    if (jnMigrateChecked) return;
+    jnMigrateChecked = true;
+
+    const ids = jnStudentList().map(s => s.id);
+    if (!ids.length) return;
+
+    try {
+        const stRes = await fetch(
+            `${jnBase()}/journal-status?ids=${encodeURIComponent(ids.join(','))}`,
+            { headers: jnHeaders() }
+        );
+        if (!stRes.ok) return;
+        const stat = await stRes.json();
+        if (!stat.legacy) return;
+
+        window.modal.notify && window.modal.notify(
+            `检测到 ${stat.legacy} 份旧版明文历程，正在迁移为加密格式…`, 'info');
+
+        const r = await fetch(`${jnBase()}/journal-migrate`, {
+            method: 'POST',
+            headers: jnHeaders(true),
+            body: JSON.stringify({ ids })
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+
+        window.modal.notify && window.modal.notify(
+            j.migrated
+                ? `历程迁移完成：${j.migrated} 份已加密（旧明文已覆盖）`
+                : '历程已是最新格式，无需迁移',
+            'success');
+
+        if (j.failed && j.failed.length) {
+            console.warn('历程迁移失败的学号:', j.failed);
+        }
+    } catch (e) {
+        // 迁移失败不能挡住历程本身
+        console.warn('历程迁移检查失败:', e);
     }
 }
 

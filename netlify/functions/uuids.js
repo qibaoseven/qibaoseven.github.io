@@ -533,6 +533,14 @@ async function addUuid(classStore, studentId, uid, options = {}) {
     if (!Number.isInteger(subject) || subject < 0) throw new Error('缺少或非法的 subject_id');
     if (!Number.isInteger(type) || type < 0) throw new Error('缺少或非法的 type_id');
 
+    // 作业系统已初始化时，学号必须落在 1..studentCount。
+    // 以前这里只有 Math.max(students, sid+1) 自动扩表，绑 53 号会悄悄把表撑大，
+    // 结果卡绑上了却永远刷不了（刷卡走另一条路径会报「无效的学生ID」）。
+    const metaCount = Number(options.meta && options.meta.studentCount) || 0;
+    if (metaCount > 0 && (sid < 1 || sid > metaCount)) {
+        throw new Error(`学号超出范围（本班 1~${metaCount}）`);
+    }
+
     const students = Math.max(Number(options.students) || 0, sid + 1);
     const store = await loadUuids(classStore, options.meta || null, students);
 
