@@ -1,0 +1,22 @@
+Sketch uses 1479801 bytes (112%) of program storage space. Maximum is 1310720 bytes.
+Global variables use 61924 bytes (18%) of dynamic memory, leaving 265756 bytes for local variables. Maximum is 327680 bytes.
+Sketch too big; see https://support.arduino.cc/hc/en-us/articles/360013825179 for tips on reducing it.
+
+[92mUsed library[0m        [92mVersion[0m [90mPath[0m
+[93mWiFi[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/WiFi[0m
+[93mNetworking[0m          4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Network[0m
+[93mHTTPClient[0m          4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/HTTPClient[0m
+[93mNetworkClientSecure[0m 4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/NetworkClientSecure[0m
+[93mLittleFS[0m            4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/LittleFS[0m
+[93mFS[0m                  4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/FS[0m
+[93mWire[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Wire[0m
+[93mAdafruit PN532[0m      1.3.4   [90m/home/runner/Arduino/libraries/Adafruit_PN532[0m
+[93mAdafruit BusIO[0m      1.17.4  [90m/home/runner/Arduino/libraries/Adafruit_BusIO[0m
+[93mSPI[0m                 4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/SPI[0m
+[93mWebServer[0m           4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/WebServer[0m
+[93mUpdate[0m              4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Update[0m
+[93mHash[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Hash[0m
+
+[92mUsed platform[0m [92mVersion[0m [90mPath[0m
+[93mesp32:esp32[0m   4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0[0m
+Error during build: text section exceeds available space in board

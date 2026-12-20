@@ -1,17 +1,6 @@
-In file included from /home/runner/Arduino/libraries/Adafruit_PN532/Adafruit_PN532.h:19,
-                 from /home/runner/Arduino/libraries/Adafruit_PN532/Adafruit_PN532.cpp:60:
-/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:46:9: error: 'BitOrder' does not name a type
-   46 | typedef BitOrder BusIOBitOrder;
-      |         ^~~~~~~~
-/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:99:22: error: 'BusIOBitOrder' has not been declared
-   99 |                      BusIOBitOrder dataOrder = SPI_BITORDER_MSBFIRST,
-      |                      ^~~~~~~~~~~~~
-/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:108:22: error: 'BusIOBitOrder' has not been declared
-  108 |                      BusIOBitOrder dataOrder = SPI_BITORDER_MSBFIRST,
-      |                      ^~~~~~~~~~~~~
-/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:137:3: error: 'BusIOBitOrder' does not name a type
-  137 |   BusIOBitOrder _dataOrder;
-      |   ^~~~~~~~~~~~~
+Sketch uses 1479801 bytes (112%) of program storage space. Maximum is 1310720 bytes.
+Global variables use 61924 bytes (18%) of dynamic memory, leaving 265756 bytes for local variables. Maximum is 327680 bytes.
+Sketch too big; see https://support.arduino.cc/hc/en-us/articles/360013825179 for tips on reducing it.
 
 [92mUsed library[0m        [92mVersion[0m [90mPath[0m
 [93mWiFi[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/WiFi[0m
@@ -30,4 +19,4 @@ In file included from /home/runner/Arduino/libraries/Adafruit_PN532/Adafruit_PN5
 
 [92mUsed platform[0m [92mVersion[0m [90mPath[0m
 [93mesp32:esp32[0m   4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0[0m
-Error during build: exit status 1
+Error during build: text section exceeds available space in board
