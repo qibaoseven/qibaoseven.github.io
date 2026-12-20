@@ -93,7 +93,7 @@ jobs:
             --fqbn "$FQBN" \
             --build-path "$RUNNER_TEMP/build" \
             --build-property "compiler.path=$WRAP/" \
-            --build-property "build.extra_flags=-DBUILD_NUMBER=${GITHUB_RUN_NUMBER}UL" \
+            --build-property "build.extra_flags=-DBUILD_NUMBER=${GITHUB_RUN_NUMBER}UL -DESP32=1" \
             --output-dir out \
             firmware/revAH/homework 2>&1 | tee build.log
           rc=${PIPESTATUS[0]}
