@@ -1,0 +1,7 @@
+commit=3295e9d0ed006eddb779efc6a17b0010ae7f74c2
+run_number=3
+run_id=50645312809
+outcome=failure
+compile_rc=1
+fqbn=esp32:esp32:esp32c6
+date_utc=2026-12-20T15:43:28Z

@@ -1,0 +1,33 @@
+In file included from /home/runner/Arduino/libraries/Adafruit_PN532/Adafruit_PN532.h:19,
+                 from /home/runner/Arduino/libraries/Adafruit_PN532/Adafruit_PN532.cpp:60:
+/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:46:9: error: 'BitOrder' does not name a type
+   46 | typedef BitOrder BusIOBitOrder;
+      |         ^~~~~~~~
+/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:99:22: error: 'BusIOBitOrder' has not been declared
+   99 |                      BusIOBitOrder dataOrder = SPI_BITORDER_MSBFIRST,
+      |                      ^~~~~~~~~~~~~
+/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:108:22: error: 'BusIOBitOrder' has not been declared
+  108 |                      BusIOBitOrder dataOrder = SPI_BITORDER_MSBFIRST,
+      |                      ^~~~~~~~~~~~~
+/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:137:3: error: 'BusIOBitOrder' does not name a type
+  137 |   BusIOBitOrder _dataOrder;
+      |   ^~~~~~~~~~~~~
+
+[92mUsed library[0m        [92mVersion[0m [90mPath[0m
+[93mWiFi[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/WiFi[0m
+[93mNetworking[0m          4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Network[0m
+[93mHTTPClient[0m          4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/HTTPClient[0m
+[93mNetworkClientSecure[0m 4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/NetworkClientSecure[0m
+[93mLittleFS[0m            4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/LittleFS[0m
+[93mFS[0m                  4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/FS[0m
+[93mWire[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Wire[0m
+[93mAdafruit PN532[0m      1.3.4   [90m/home/runner/Arduino/libraries/Adafruit_PN532[0m
+[93mAdafruit BusIO[0m      1.17.4  [90m/home/runner/Arduino/libraries/Adafruit_BusIO[0m
+[93mSPI[0m                 4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/SPI[0m
+[93mWebServer[0m           4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/WebServer[0m
+[93mUpdate[0m              4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Update[0m
+[93mHash[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Hash[0m
+
+[92mUsed platform[0m [92mVersion[0m [90mPath[0m
+[93mesp32:esp32[0m   4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0[0m
+Error during build: exit status 1
