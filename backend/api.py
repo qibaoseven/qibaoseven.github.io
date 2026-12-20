@@ -56,6 +56,8 @@ from journal import (
     get_journals,
     append_journal,
     export_journals,
+    inspect_journals,
+    migrate_journals,
     normalize_student_id,
 )
 from uuids import (
@@ -1017,22 +1019,106 @@ def route_uuids_add(path):
 
 # ---------- 学生历程 ----------
 
+def require_class_password(class_store):
+    """班级密码校验：X-Password 用于解密，X-Password-Hash 用于比对。
+
+    返回 (password, error_response)；error_response 非 None 时应直接返回它。
+    与主数据 / 作业端点同一套口径。
+    """
+    password = request.headers.get('X-Password')
+    password_hash = request.headers.get('X-Password-Hash')
+
+    if not password:
+        return None, json_response({'error': '缺少密码参数'}, 400)
+    if not password_hash:
+        return None, json_response({'error': '缺少密码哈希参数'}, 400)
+
+    stored_hash = asyncio_run(class_store.get('password_hash'))
+    if stored_hash and password_hash != stored_hash:
+        return None, json_response({'error': '密码错误'}, 401)
+
+    return password, None
+
+
+def route_journal_status(path):
+    """GET /api/class/{id}/journal-status?ids=1,2,3
+    探测存储形态，网页端据此判断是否需要把旧版明文迁移成密文。
+    """
+    class_id = get_class_id(path)
+    if not class_id:
+        return json_response({'error': '缺少班级 ID'}, 400)
+
+    ids_param = request.args.get('ids', '')
+    ids = [s.strip() for s in ids_param.split(',') if s.strip()]
+    if len(ids) > 500:
+        return json_response({'error': '一次最多检查 500 名学生'}, 400)
+
+    class_store = get_store_for_class(class_id)
+    password, err = require_class_password(class_store)
+    if err:
+        return err
+
+    stat = asyncio_run(inspect_journals(class_store, ids))
+    return json_response(stat)
+
+
+def route_journal_migrate(path):
+    """POST /api/class/{id}/journal-migrate  body: {"ids": [...]}
+    把旧版明文历程原地改写成密文 —— 旧明文不保留，幂等。
+    """
+    class_id = get_class_id(path)
+    if not class_id:
+        return json_response({'error': '缺少班级 ID'}, 400)
+
+    class_store = get_store_for_class(class_id)
+    password, err = require_class_password(class_store)
+    if err:
+        return err
+
+    payload = body_json()
+    ids = payload.get('ids') if isinstance(payload, dict) else None
+    if not isinstance(ids, list):
+        ids = []
+    if len(ids) > 500:
+        return json_response({'error': '一次最多迁移 500 名学生'}, 400)
+
+    try:
+        result = asyncio_run(migrate_journals(class_store, ids, password))
+        return json_response(result)
+    except Exception as e:
+        return json_response({'error': str(e)}, 401)
+
+
 def route_journal_one(path):
     """GET /api/class/{id}/journal/{sid}"""
     class_id = get_class_id(path)
+    if not class_id:
+        return json_response({'error': '缺少班级 ID'}, 400)
+
     m = re.search(r'/journal/([A-Za-z0-9_-]+)', path)
     student_id = normalize_student_id(m.group(1) if m else None)
     if not student_id:
         return json_response({'error': '无效的学号'}, 400)
 
     class_store = get_store_for_class(class_id)
-    text = asyncio_run(get_journal(class_store, student_id))
+    password, err = require_class_password(class_store)
+    if err:
+        return err
+
+    try:
+        text = asyncio_run(get_journal(class_store, student_id, password))
+    except Exception as e:
+        return json_response({'error': str(e)}, 401)
+
     return json_response({'student_id': student_id, 'journal': text, 'length': len(text)})
 
 
 def route_journals_batch(path):
     """GET /api/class/{id}/journals?ids=1,2,3"""
     class_id = get_class_id(path)
+    if not class_id:
+        return json_response({'error': '缺少班级 ID'}, 400)
+
     ids_param = request.args.get('ids', '')
     ids = [s.strip() for s in ids_param.split(',') if s.strip()]
 
@@ -1040,7 +1126,14 @@ def route_journals_batch(path):
         return json_response({'error': '一次最多查询 200 名学生'}, 400)
 
     class_store = get_store_for_class(class_id)
-    journals = asyncio_run(get_journals(class_store, ids))
+    password, err = require_class_password(class_store)
+    if err:
+        return err
+
+    try:
+        journals = asyncio_run(get_journals(class_store, ids, password))
+    except Exception as e:
+        return json_response({'error': str(e)}, 401)
 
     result = {sid: {'journal': text, 'length': len(text)} for sid, text in journals.items()}
     return json_response({'journals': result})
@@ -1049,6 +1142,9 @@ def route_journals_batch(path):
 def route_journal_append(path):
     """POST /api/class/{id}/journal"""
     class_id = get_class_id(path)
+    if not class_id:
+        return json_response({'error': '缺少班级 ID'}, 400)
+
     payload = body_json()
 
     student_id = normalize_student_id(payload.get('student_id'))
@@ -1060,12 +1156,16 @@ def route_journal_append(path):
         return json_response({'error': 'content 不能为空'}, 400)
 
     class_store = get_store_for_class(class_id)
+    password, err = require_class_password(class_store)
+    if err:
+        return err
+
     try:
         result = asyncio_run(append_journal(class_store, student_id, content, {
             'operator': payload.get('operator', ''),
             'operator_role': payload.get('operator_role', ''),
             'operator_name': payload.get('operator_name', ''),
-        }))
+        }, password))
         return json_response({
             'message': '已追加',
             'student_id': student_id,
@@ -1074,12 +1174,15 @@ def route_journal_append(path):
             'length': result['length'],
         })
     except Exception as e:
-        return json_response({'error': str(e)}, 400)
+        return json_response({'error': str(e)}, 401)
 
 
 def route_journal_export(path):
     """GET /api/class/{id}/journal-export?ids=&names="""
     class_id = get_class_id(path)
+    if not class_id:
+        return json_response({'error': '缺少班级 ID'}, 400)
+
     ids_param = request.args.get('ids', '')
     ids = [s.strip() for s in ids_param.split(',') if s.strip()]
     names = request.args.get('names', '').split(',')
@@ -1088,7 +1191,14 @@ def route_journal_export(path):
                 for idx, i in enumerate(ids)]
 
     class_store = get_store_for_class(class_id)
-    result = asyncio_run(export_journals(class_store, students))
+    password, err = require_class_password(class_store)
+    if err:
+        return err
+
+    try:
+        result = asyncio_run(export_journals(class_store, students, password))
+    except Exception as e:
+        return json_response({'error': str(e)}, 401)
 
     stamp = datetime.now().strftime('%Y-%m-%d')
     # 同样是 ASCII 文件名，安全
@@ -1191,6 +1301,14 @@ def dispatch(path):
             return route_homework_day(path)
 
         # ---- 历程 ----
+        # 注意：/journal-status 与 /journal-migrate 必须排在 /journal 之前，
+        # 否则会被「'/journal' in path」的宽匹配吃掉
+        if method == 'GET' and '/api/class/' in path and '/journal-status' in path:
+            return route_journal_status(path)
+
+        if method == 'POST' and '/api/class/' in path and '/journal-migrate' in path:
+            return route_journal_migrate(path)
+
         if method == 'GET' and '/api/class/' in path and '/journal/' in path:
             return route_journal_one(path)
 
