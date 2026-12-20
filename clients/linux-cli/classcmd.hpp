@@ -240,7 +240,7 @@ inline int cmdGacha(const Client& c, int sid, int times) {
 }
 
 inline int cmdJournal(const Client& c, int sid) {
-    js::Value v = c.get("/api/class/" + c.cfg.classId + "/journal/" + std::to_string(sid), false);
+    js::Value v = c.get("/api/class/" + c.cfg.classId + "/journal/" + std::to_string(sid), true);
     std::string body = v["journal"].asStr();
     if (body.empty()) std::printf("（学号 %d 还没有历程记录）\n", sid);
     else std::printf("%s", body.c_str());
@@ -255,7 +255,7 @@ inline int cmdJournalAdd(const Client& c, int sid, const std::string& content, c
         body.set("operator_name", js::Value::str(operatorName));
         body.set("operator_role", js::Value::str("admin"));
     }
-    c.post("/api/class/" + c.cfg.classId + "/journal", body, false);
+    c.post("/api/class/" + c.cfg.classId + "/journal", body, true);
     std::printf("✓ 已追加到学号 %d 的历程\n", sid);
     return 0;
 }
@@ -268,9 +268,12 @@ inline int cmdJournalExport(const Client& c) {
         ids += kv.first;
         names += kv.second.asStr();
     }
+    // 历程导出同样要班级密码（v0.47 起）
+    auto hdrs = c.headers(true, false);
+    for (auto& kv : hdrs) if (kv.first == "Accept") kv.second = "text/plain";
     auto r = http::request("GET",
         c.cfg.server + "/api/class/" + c.cfg.classId + "/journal-export?ids=" + ids + "&names=" + names,
-        {{"Accept", "text/plain"}});
+        hdrs);
     if (!r.ok()) { std::printf("导出失败: HTTP %ld\n", r.code); return 1; }
     std::printf("%s", r.body.c_str());
     return 0;

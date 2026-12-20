@@ -345,8 +345,8 @@ object Api {
         }
     }
 
-    // ---------- 学生历程 ----------
-    fun journal(studentId: Int): Result<String> = when (val r = open("/api/class/$classId/journal/$studentId", "GET", null, auth = false)) {
+    // ---------- 学生历程（v0.47 起需要班级密码，与主数据同口径） ----------
+    fun journal(studentId: Int): Result<String> = when (val r = open("/api/class/$classId/journal/$studentId", "GET", null, auth = true)) {
         is Result.Err -> r
         is Result.Ok -> {
             val (code, body) = r.value
@@ -362,7 +362,7 @@ object Api {
             body.put("operator_name", operator)
             body.put("operator_role", "admin")
         }
-        return when (val r = open("/api/class/$classId/journal", "POST", body.toString(), auth = false)) {
+        return when (val r = open("/api/class/$classId/journal", "POST", body.toString(), auth = true)) {
             is Result.Err -> r
             is Result.Ok -> {
                 val (code, text) = r.value
