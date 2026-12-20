@@ -1,0 +1,168 @@
+name: build-firmware-revAH
+
+on:
+  push:
+    branches: [pcb-hw-revAH]
+    paths:
+      - 'firmware/revAH/**'
+      - '.github/workflows/build-firmware-revAH.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-firmware-revAH-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI_RESULTS_BRANCH: ci-results
+  FQBN: esp32:esp32:esp32c6
+  CCACHE_DIR: /home/runner/.cache/ccache
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Cache Arduino ESP32 core
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.arduino15
+          key: arduino-esp32-4.0.0-${{ runner.os }}-v1
+          restore-keys: |
+            arduino-esp32-4.0.0-${{ runner.os }}-
+
+      - name: Install ESP32-C6 RISC-V core and libraries
+        run: |
+          set -eux
+          arduino-cli config init --overwrite || true
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          if ! arduino-cli core list | grep -q '^esp32:esp32'; then
+            arduino-cli core install esp32:esp32@4.0.0 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          fi
+          arduino-cli lib install "Adafruit PN532@1.3.4" "Adafruit BusIO@1.17.4"
+
+      - name: Setup ccache wrapper
+        id: ccache
+        run: |
+          set -eux
+          command -v ccache >/dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq ccache; }
+          ccache -M 2G
+          ccache -z
+          TOOLBIN=$(find /home/runner/.arduino15/packages/esp32/tools/esp-rv32 -type f -name riscv32-esp-elf-g++ -printf '%h\n' | head -1)
+          test -n "$TOOLBIN"
+          WRAP="$RUNNER_TEMP/ccache-bin"
+          mkdir -p "$WRAP"
+          for f in "$TOOLBIN"/*; do
+            n=$(basename "$f")
+            if [ "$n" != "riscv32-esp-elf-gcc" ] && [ "$n" != "riscv32-esp-elf-g++" ]; then
+              ln -sf "$f" "$WRAP/$n"
+            fi
+          done
+          printf '#!/bin/sh\nexec ccache "%s" "$@"\n' "$TOOLBIN/riscv32-esp-elf-gcc" > "$WRAP/riscv32-esp-elf-gcc"
+          printf '#!/bin/sh\nexec ccache "%s" "$@"\n' "$TOOLBIN/riscv32-esp-elf-g++" > "$WRAP/riscv32-esp-elf-g++"
+          chmod +x "$WRAP/riscv32-esp-elf-gcc" "$WRAP/riscv32-esp-elf-g++"
+          echo "WRAP=$WRAP" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-revAH-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-revAH-${{ runner.os }}-
+
+      - name: Compile ESP32-C6 firmware
+        id: compile
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          rm -rf out
+          set +e
+          arduino-cli compile \
+            --fqbn "$FQBN" \
+            --build-path "$RUNNER_TEMP/build" \
+            --build-property "compiler.path=$WRAP/" \
+            --build-property "build.extra_flags=-DBUILD_NUMBER=${GITHUB_RUN_NUMBER}UL" \
+            --output-dir out \
+            firmware/revAH/homework 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          echo "$rc" > compile_rc
+          ccache -s > ccache.log 2>&1 || true
+          exit $rc
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-revAH-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}
+
+      - name: Publish build result to ci-results branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ID: ${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          COMPILE_OUTCOME: ${{ steps.compile.outcome }}
+        run: |
+          set -eux
+          RES="$RUNNER_TEMP/result"
+          rm -rf "$RES"; mkdir -p "$RES"
+          cp build.log "$RES/build.log" 2>/dev/null || echo "no build.log" > "$RES/build.log"
+          cp ccache.log "$RES/ccache.log" 2>/dev/null || true
+          cp compile_rc "$RES/compile_rc" 2>/dev/null || echo 1 > "$RES/compile_rc"
+          {
+            echo "commit=$COMMIT_SHA"
+            echo "run_number=$RUN_NUMBER"
+            echo "run_id=$RUN_ID"
+            echo "outcome=$COMPILE_OUTCOME"
+            echo "compile_rc=$(cat "$RES/compile_rc" 2>/dev/null || echo 1)"
+            echo "fqbn=$FQBN"
+            echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$RES/status.txt"
+          if [ -f out/homework.ino.bin ]; then
+            cp out/homework.ino.bin "$RES/OpenStu_RevAH_esp32c6.bin"
+            (cd "$RES" && sha256sum OpenStu_RevAH_esp32c6.bin > SHA256SUMS)
+          fi
+          if [ -f out/homework.ino.elf ]; then cp out/homework.ino.elf "$RES/OpenStu_RevAH_esp32c6.elf"; fi
+          if [ -f out/homework.ino.map ]; then cp out/homework.ino.map "$RES/OpenStu_RevAH_esp32c6.map"; fi
+
+          STORE="$RUNNER_TEMP/ci-store"
+          rm -rf "$STORE"; mkdir -p "$STORE"
+          git init "$STORE"
+          git -C "$STORE" config user.name "github-actions[bot]"
+          git -C "$STORE" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$STORE" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$STORE" -c http.extraheader="AUTHORIZATION: bearer ${GH_TOKEN}" fetch --depth=1 origin "$CI_RESULTS_BRANCH" || true
+          if git -C "$STORE" rev-parse --verify FETCH_HEAD >/dev/null 2>&1; then
+            git -C "$STORE" checkout -B "$CI_RESULTS_BRANCH" FETCH_HEAD
+          else
+            git -C "$STORE" checkout --orphan "$CI_RESULTS_BRANCH"
+            git -C "$STORE" rm -rf --cached . || true
+          fi
+          mkdir -p "$STORE/revAH/latest" "$STORE/revAH/runs/run-${RUN_NUMBER}"
+          rm -rf "$STORE/revAH/latest"
+          cp -a "$RES" "$STORE/revAH/latest"
+          cp -a "$RES" "$STORE/revAH/runs/run-${RUN_NUMBER}"
+          # keep only 10 recent run directories
+          ls -1dt "$STORE"/revAH/runs/run-* 2>/dev/null | tail -n +11 | xargs -r rm -rf
+          cd "$STORE"
+          git add -A
+          git commit -m "ci(revAH): run ${RUN_NUMBER} rc=$(cat "$RES/compile_rc" 2>/dev/null || echo 1) ${COMMIT_SHA::7}" || echo "nothing to commit"
+          git -c http.extraheader="AUTHORIZATION: bearer ${GH_TOKEN}" push origin HEAD:"$CI_RESULTS_BRANCH"
+
+      - name: Fail job if compile failed
+        if: steps.compile.outcome != 'success'
+        run: exit 1
