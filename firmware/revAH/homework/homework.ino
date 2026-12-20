@@ -28,6 +28,9 @@
 #include <WiFiClientSecure.h>
 #include <time.h>
 #include <LittleFS.h>
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+#include <esp_system.h>
+#endif
 #include "logbuf.h"
 #include "hardware_pins.h"
 #include "buzzer.h"
@@ -119,6 +122,27 @@ static void showHome();                      // 网页拉完字库后回主界�
 
 static uint8_t  requiredList[CARD_SUBJECT_MAX];
 static char     subjectName[CARD_SUBJECT_MAX][20];
+
+// 作业项（科目·项目）与 Flash 离线队列必须在 showHome/自动原型之前声明
+#define HW_ITEM_MAX 24
+#define HW_TYPE_MAX 8
+#define HW_TYPE_NAME_MAX 20
+struct HwItem { uint8_t subject; int8_t type; };   // type=-1 表示整科（无项目/种类）
+static HwItem hwItems[HW_ITEM_MAX];
+static int    hwItemCount = 0;
+static char   typeNames[CARD_SUBJECT_MAX][HW_TYPE_MAX][HW_TYPE_NAME_MAX];
+#define CARD_QUEUE_FILE "/cardq.bin"
+#define CARD_QUEUE_MAGIC 0x4F535131UL
+struct CardQueueRec {
+  uint32_t magic;
+  uint8_t  len;
+  uint8_t  uid[CARD_UID_MAX];
+  uint32_t epoch;
+  char     date[11];
+  uint8_t  nItems;
+  uint8_t  subjects[HW_ITEM_MAX];
+  int8_t   types[HW_ITEM_MAX];
+};
 static int      requiredCount = 0;
 static int      classStudents = 0;
 static uint32_t statusUntil   = 0;        // 0 = 显示时钟
@@ -267,13 +291,6 @@ static void showMessage(const char* msg) {
 //   items:[[subject,type_or_null],...] 新字段（科目·项目/种类）
 //   types:{"0":["练习与测试","试卷"],...}
 // 本固件优先使用 items；没有 items 时才回退到 required（兼容旧服务端）。
-#define HW_ITEM_MAX 24
-#define HW_TYPE_MAX 8
-#define HW_TYPE_NAME_MAX 20
-struct HwItem { uint8_t subject; int8_t type; };   // type=-1 表示整科（无项目/种类）
-static HwItem hwItems[HW_ITEM_MAX];
-static int    hwItemCount = 0;
-static char   typeNames[CARD_SUBJECT_MAX][HW_TYPE_MAX][HW_TYPE_NAME_MAX];
 
 static int jsonIntAfter(const char* payload, const char* key, int defVal) {
   const char* p = strstr(payload, key);
@@ -513,19 +530,6 @@ static int postUpdate(const uint8_t* uid, uint8_t len, const char* date,
 // ========================================
 // 刷卡离线队列：先落 Flash，再上传
 // ========================================
-#define CARD_QUEUE_FILE "/cardq.bin"
-#define CARD_QUEUE_MAGIC 0x4F535131UL
-struct CardQueueRec {
-  uint32_t magic;
-  uint8_t  len;
-  uint8_t  uid[CARD_UID_MAX];
-  uint32_t epoch;
-  char     date[11];
-  uint8_t  nItems;
-  uint8_t  subjects[HW_ITEM_MAX];
-  int8_t   types[HW_ITEM_MAX];
-};
-
 static int queueCount() {
   if (!ensureFs()) return 0;
   File f = LittleFS.open(CARD_QUEUE_FILE, "r");
@@ -1214,7 +1218,7 @@ static void drawInfoPage(uint8_t page) {
     screenText(0, 4, l);
     snprintf(l, sizeof(l), "build %s", __DATE__);
     screenText(0, 5, l);
-    snprintf(l, sizeof(l), "rst %.15s", ESP.getResetReason().c_str());
+    snprintf(l, sizeof(l), "rst %d", (int)esp_reset_reason());
     screenText(0, 6, l);
     screenText(0, 7, "tap next  hold quit");
   } else {
@@ -1231,10 +1235,9 @@ static void drawInfoPage(uint8_t page) {
     screenText(0, 4, l);
     snprintf(l, sizeof(l), "rssi %d dBm", WiFi.RSSI());
     screenText(0, 5, l);
-    FSInfo fi;
-    if (ensureFs() && LittleFS.info(fi)) {
+    if (ensureFs()) {
       snprintf(l, sizeof(l), "fs %uK/%uK  heap %uK",
-               (unsigned)(fi.usedBytes >> 10), (unsigned)(fi.totalBytes >> 10),
+               (unsigned)(LittleFS.usedBytes() >> 10), (unsigned)(LittleFS.totalBytes() >> 10),
                (unsigned)(ESP.getFreeHeap() >> 10));
     } else {
       snprintf(l, sizeof(l), "fs mount fail heap %uK", (unsigned)(ESP.getFreeHeap() >> 10));

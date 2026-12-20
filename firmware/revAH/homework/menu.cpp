@@ -175,9 +175,14 @@ static void draw() {
 void menuLangScan() {
     langCount = 0;
     if (LittleFS.begin()) {
-        Dir dir = LittleFS.openDir("/lang");
-        while (dir.next() && langCount < MENU_LANG_MAX) {
-            String n = dir.fileName();
+        File dir = LittleFS.open("/lang");
+        while (dir && langCount < MENU_LANG_MAX) {
+            File f = dir.openNextFile();
+            if (!f) break;
+            String n = f.name();
+            int slash = n.lastIndexOf('/');
+            if (slash >= 0) n = n.substring(slash + 1);
+            f.close();
             if (n.length() < 5 || !n.endsWith(".txt")) continue;
             String code = n.substring(0, n.length() - 4);
             if (code.length() == 0 || code.length() >= 8) continue;
@@ -194,6 +199,7 @@ void menuLangScan() {
             langItems[langCount].actionId = ACT_LANG_PICK;
             langCount++;
         }
+        if (dir) dir.close();
     }
     if (langCount == 0) {
         strcpy(langCodes[0], "en");

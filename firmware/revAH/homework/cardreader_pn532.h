@@ -11,6 +11,10 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+// ESP32 core 4.0 stops defining the legacy ESP32 macro that Adafruit_BusIO 1.17.4 checks.
+#if defined(ARDUINO_ARCH_ESP32) && !defined(ESP32)
+#define ESP32 1
+#endif
 #include <Adafruit_PN532.h>
 #include "hardware_pins.h"
 

@@ -153,9 +153,10 @@ jobs:
             git -C "$STORE" checkout --orphan "$CI_RESULTS_BRANCH"
             git -C "$STORE" rm -rf --cached . || true
           fi
-          mkdir -p "$STORE/revAH/latest" "$STORE/revAH/runs/run-${RUN_NUMBER}"
-          rm -rf "$STORE/revAH/latest"
+          rm -rf "$STORE/revAH/latest" "$STORE/revAH/runs/run-${RUN_NUMBER}"
+          mkdir -p "$STORE/revAH"
           cp -a "$RES" "$STORE/revAH/latest"
+          mkdir -p "$STORE/revAH/runs"
           cp -a "$RES" "$STORE/revAH/runs/run-${RUN_NUMBER}"
           # keep only 10 recent run directories
           ls -1dt "$STORE"/revAH/runs/run-* 2>/dev/null | tail -n +11 | xargs -r rm -rf

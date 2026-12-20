@@ -284,10 +284,9 @@ static void otaUploadData() {
   HTTPUpload& up = webSrv.upload();
   if (up.status == UPLOAD_FILE_START) {
     otaGot    = 0;
-    // 本核心的 header("Content-Length") 永远是空串：collectHeaders() 只注册了
-    // Authorization 和 ETag 两个键，_collectHeader 只填这两个槽，其它头一律丢弃。
-    // 唯一可靠的长度在 HTTPUpload::contentLength 里（_parseForm 里赋的 len）。
-    otaTotal  = (uint32_t)up.contentLength;
+    // ESP32 WebServer 的 HTTPUpload 结构里文件总大小字段叫 totalSize
+    // （ESP8266 叫 contentLength）。
+    otaTotal  = (uint32_t)up.totalSize;
     otaShownK = 0xFFFFFFFF;
     otaLcdProgress();
     logf("[ota] start %s total=%lu\n", up.filename.c_str(), (unsigned long)otaTotal);
