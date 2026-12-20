@@ -1,7 +1,7 @@
-commit=c052b7f16f67b8910db60730b336b2fb9652d430
-run_number=4
-run_id=50646015053
-outcome=failure
-compile_rc=1
-fqbn=esp32:esp32:esp32c6
-date_utc=2026-12-20T15:50:34Z
+commit=54cec386aa410349cd6a75c4ab55874ee14036a9
+run_number=5
+run_id=50646378443
+outcome=success
+compile_rc=0
+fqbn=esp32:esp32:esp32c6:PartitionScheme=default_8MB
+date_utc=2026-12-20T15:53:45Z
