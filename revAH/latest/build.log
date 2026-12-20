@@ -1,0 +1,94 @@
+In file included from /home/runner/Arduino/libraries/Adafruit_PN532/Adafruit_PN532.h:19,
+                 from /home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/cardreader_pn532.h:14,
+                 from /home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/cardreader.h:30,
+                 from /home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:70:
+/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:46:9: error: 'BitOrder' does not name a type
+   46 | typedef BitOrder BusIOBitOrder;
+      |         ^~~~~~~~
+/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:99:22: error: 'BusIOBitOrder' has not been declared
+   99 |                      BusIOBitOrder dataOrder = SPI_BITORDER_MSBFIRST,
+      |                      ^~~~~~~~~~~~~
+/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:108:22: error: 'BusIOBitOrder' has not been declared
+  108 |                      BusIOBitOrder dataOrder = SPI_BITORDER_MSBFIRST,
+      |                      ^~~~~~~~~~~~~
+/home/runner/Arduino/libraries/Adafruit_BusIO/Adafruit_SPIDevice.h:137:3: error: 'BusIOBitOrder' does not name a type
+  137 |   BusIOBitOrder _dataOrder;
+      |   ^~~~~~~~~~~~~
+In file included from /home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:86:
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/ota_web.h: In function 'void otaUploadData()':
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/ota_web.h:290:30: error: 'struct HTTPUpload' has no member named 'contentLength'
+  290 |     otaTotal  = (uint32_t)up.contentLength;
+      |                              ^~~~~~~~~~~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino: At global scope:
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:560:23: error: 'CardQueueRec' was not declared in this scope
+  560 | static bool queuePeek(CardQueueRec* out) {
+      |                       ^~~~~~~~~~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:560:37: error: 'out' was not declared in this scope
+  560 | static bool queuePeek(CardQueueRec* out) {
+      |                                     ^~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:592:31: error: 'CardQueueRec' does not name a type
+  592 | static int uploadRecord(const CardQueueRec& r, bool* changedAny) {
+      |                               ^~~~~~~~~~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino: In function 'void showHome()':
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:222:7: error: 'hwItemCount' was not declared in this scope
+  222 |   if (hwItemCount == 0) {
+      |       ^~~~~~~~~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:233:51: error: 'hwItems' was not declared in this scope
+  233 |       snprintf(t, sizeof(t), "%s/%s", subjectName[hwItems[pi].subject][0] ? subjectName[hwItems[pi].subject] : "S", "item");
+      |                                                   ^~~~~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino: At global scope:
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:560:40: error: 'bool queuePeek(CardQueueRec*)' redeclared as different kind of entity
+  560 | static bool queuePeek(CardQueueRec* out) {
+      |                                        ^
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:560:13: note: previous declaration 'bool queuePeek'
+  560 | static bool queuePeek(CardQueueRec* out) {
+      |             ^~~~~~~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino: In function 'void handleCard(const uint8_t*, uint8_t)':
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:632:17: error: 'queuePeek' cannot be used as a function
+  632 |   if (!queuePeek(&r)) return;
+      |        ~~~~~~~~~^~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino: In function 'void drawInfoPage(uint8_t)':
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:1217:45: error: 'class EspClass' has no member named 'getResetReason'
+ 1217 |     snprintf(l, sizeof(l), "rst %.15s", ESP.getResetReason().c_str());
+      |                                             ^~~~~~~~~~~~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:1234:5: error: 'FSInfo' was not declared in this scope
+ 1234 |     FSInfo fi;
+      |     ^~~~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:1235:32: error: 'class fs::LittleFSFS' has no member named 'info'
+ 1235 |     if (ensureFs() && LittleFS.info(fi)) {
+      |                                ^~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:1235:37: error: 'fi' was not declared in this scope; did you mean 'fs'?
+ 1235 |     if (ensureFs() && LittleFS.info(fi)) {
+      |                                     ^~
+      |                                     fs
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino: In function 'void loop()':
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/homework.ino:1774:20: error: 'queuePeek' cannot be used as a function
+ 1774 |       if (queuePeek(&qr)) {
+      |           ~~~~~~~~~^~~~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/menu.cpp: In function 'void menuLangScan()':
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/menu.cpp:178:9: error: 'Dir' was not declared in this scope
+  178 |         Dir dir = LittleFS.openDir("/lang");
+      |         ^~~
+/home/runner/work/qibaoseven.github.io/qibaoseven.github.io/firmware/revAH/homework/menu.cpp:179:16: error: 'dir' was not declared in this scope; did you mean 'div'?
+  179 |         while (dir.next() && langCount < MENU_LANG_MAX) {
+      |                ^~~
+      |                div
+
+[92mUsed library[0m        [92mVersion[0m [90mPath[0m
+[93mWiFi[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/WiFi[0m
+[93mNetworking[0m          4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Network[0m
+[93mHTTPClient[0m          4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/HTTPClient[0m
+[93mNetworkClientSecure[0m 4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/NetworkClientSecure[0m
+[93mLittleFS[0m            4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/LittleFS[0m
+[93mFS[0m                  4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/FS[0m
+[93mWire[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Wire[0m
+[93mAdafruit PN532[0m      1.3.4   [90m/home/runner/Arduino/libraries/Adafruit_PN532[0m
+[93mAdafruit BusIO[0m      1.17.4  [90m/home/runner/Arduino/libraries/Adafruit_BusIO[0m
+[93mSPI[0m                 4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/SPI[0m
+[93mWebServer[0m           4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/WebServer[0m
+[93mUpdate[0m              4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Update[0m
+[93mHash[0m                4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0/libraries/Hash[0m
+
+[92mUsed platform[0m [92mVersion[0m [90mPath[0m
+[93mesp32:esp32[0m   4.0.0   [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/4.0.0[0m
+Error during build: exit status 1
