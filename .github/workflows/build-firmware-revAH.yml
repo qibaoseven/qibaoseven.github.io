@@ -144,8 +144,9 @@ jobs:
           git init "$STORE"
           git -C "$STORE" config user.name "github-actions[bot]"
           git -C "$STORE" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C "$STORE" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git -C "$STORE" -c http.extraheader="AUTHORIZATION: bearer ${GH_TOKEN}" fetch --depth=1 origin "$CI_RESULTS_BRANCH" || true
+          AUTH_REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$STORE" remote add origin "$AUTH_REMOTE"
+          GIT_TERMINAL_PROMPT=0 git -C "$STORE" fetch --depth=1 origin "$CI_RESULTS_BRANCH" || true
           if git -C "$STORE" rev-parse --verify FETCH_HEAD >/dev/null 2>&1; then
             git -C "$STORE" checkout -B "$CI_RESULTS_BRANCH" FETCH_HEAD
           else
@@ -161,7 +162,7 @@ jobs:
           cd "$STORE"
           git add -A
           git commit -m "ci(revAH): run ${RUN_NUMBER} rc=$(cat "$RES/compile_rc" 2>/dev/null || echo 1) ${COMMIT_SHA::7}" || echo "nothing to commit"
-          git -c http.extraheader="AUTHORIZATION: bearer ${GH_TOKEN}" push origin HEAD:"$CI_RESULTS_BRANCH"
+          GIT_TERMINAL_PROMPT=0 git -C "$STORE" push origin HEAD:"$CI_RESULTS_BRANCH"
 
       - name: Fail job if compile failed
         if: steps.compile.outcome != 'success'
