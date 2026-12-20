@@ -113,6 +113,13 @@ pub fn handle_api(req: &Request, st: &AppState) -> Response {
     }
 
     // 历程
+    // journal-status / journal-migrate 必须排在 /journal 之前，否则会被宽匹配吃掉
+    if m == "GET" && has(p, "/api/class/") && has(p, "/journal-status") {
+        return route_journal_status(req, st);
+    }
+    if m == "POST" && has(p, "/api/class/") && has(p, "/journal-migrate") {
+        return route_journal_migrate(req, st);
+    }
     if m == "GET" && has(p, "/api/class/") && has(p, "/journal/") {
         return route_journal_one(req, st);
     }

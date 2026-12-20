@@ -172,8 +172,104 @@ pub fn journal_key(sid: &str) -> String {
     format!("journal_{}", sid)
 }
 
-pub fn read_journal(store: &Store, sid: &str) -> String {
-    store.get(&journal_key(sid)).unwrap_or_default()
+// 落盘格式前缀：带前缀的是密文，不带的按老明文处理
+pub const JN_STORE_PREFIX: &str = "JNSF1:";
+
+pub enum JournalRead {
+    Ok(String),
+    NeedPassword,
+    BadPassword,
+}
+
+/// 读历程：密文必须给密码；老明文直接返回（仅限未迁移的历史数据）
+pub fn read_journal(store: &Store, sid: &str, password: &str) -> JournalRead {
+    let raw = match store.get(&journal_key(sid)) {
+        Some(v) if !v.is_empty() => v,
+        _ => return JournalRead::Ok(String::new()),
+    };
+    if !raw.starts_with(JN_STORE_PREFIX) {
+        return JournalRead::Ok(raw);
+    }
+    if password.is_empty() {
+        return JournalRead::NeedPassword;
+    }
+    let b64 = &raw[JN_STORE_PREFIX.len()..];
+    match crypto::decrypt_plain(b64, password) {
+        Some(plain) if plain.len() >= 4 && &plain[..4] == b"JNSF" => {
+            JournalRead::Ok(String::from_utf8_lossy(&plain[4..]).to_string())
+        }
+        _ => JournalRead::BadPassword,
+    }
+}
+
+/// 写历程：一律加密
+pub fn write_journal(store: &Store, sid: &str, plain: &str, password: &str) {
+    let mut payload = Vec::with_capacity(plain.len() + 4);
+    payload.extend_from_slice(b"JNSF");
+    payload.extend_from_slice(plain.as_bytes());
+    let b64 = crypto::encrypt_plain(&payload, password);
+    store.set(&journal_key(sid), &format!("{}{}", JN_STORE_PREFIX, b64));
+}
+
+/// 历程存储形态统计（网页端据此判断要不要迁移）
+pub struct JournalStat {
+    pub legacy: usize,
+    pub encrypted: usize,
+    pub empty: usize,
+    pub total: usize,
+}
+
+pub fn inspect_journals(store: &Store, ids: &[String]) -> JournalStat {
+    let mut stat = JournalStat { legacy: 0, encrypted: 0, empty: 0, total: 0 };
+    for sid in ids {
+        if !valid_student_id(sid) {
+            continue;
+        }
+        stat.total += 1;
+        match store.get(&journal_key(sid)) {
+            Some(v) if !v.is_empty() => {
+                if v.starts_with(JN_STORE_PREFIX) {
+                    stat.encrypted += 1;
+                } else {
+                    stat.legacy += 1;
+                }
+            }
+            _ => stat.empty += 1,
+        }
+    }
+    stat
+}
+
+pub struct MigrateResult {
+    pub migrated: usize,
+    pub skipped: usize,
+    pub empty: usize,
+    pub failed: Vec<String>,
+}
+
+/// 把明文历程原地改写成密文（旧明文不保留），幂等
+pub fn migrate_journals(store: &Store, ids: &[String], password: &str) -> MigrateResult {
+    let mut result = MigrateResult { migrated: 0, skipped: 0, empty: 0, failed: Vec::new() };
+    for sid in ids {
+        if !valid_student_id(sid) {
+            continue;
+        }
+        let raw = match store.get(&journal_key(sid)) {
+            Some(v) if !v.is_empty() => v,
+            _ => {
+                result.empty += 1;
+                continue;
+            }
+        };
+        if raw.starts_with(JN_STORE_PREFIX) {
+            result.skipped += 1;
+            continue;
+        }
+        // 先解出明文再走 write_journal，保证与 append 的格式完全一致
+        write_journal(store, sid, &raw, password);
+        result.migrated += 1;
+    }
+    result
 }
 
 // ---------- 密码校验 ----------
